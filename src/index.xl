@@ -1,0 +1,7 @@
+// xl-compress: DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952), in pieces or whole. This file is the public
+// surface; nothing behind it is to be imported.
+export { Format, Flush, Status, Progress, DecodeError, UNLIMITED } from "codec"
+export { GzipHeader, gzipHeader } from "container/gzip_header"
+export { Deflater, DeflateSettings, deflateSettings } from "deflater"
+export { Inflater, InflateSettings, inflateSettings } from "inflater"
+export { compress, decompress, deflate, inflate, zlibCompress, zlibDecompress, gzip, gunzip } from "whole"

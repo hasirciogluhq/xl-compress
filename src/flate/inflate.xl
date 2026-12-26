@@ -1,0 +1,454 @@
+// The decoder of raw DEFLATE (RFC 1951): a state machine that may stop after any input byte or output byte and go on in
+// the next call. It reads from and writes to a cursor, keeps the history for later calls in a window, and allocates
+// nothing per block. A fast loop runs while a whole match fits in what is left of both buffers.
+//
+// Between calls the bit buffer holds fewer than 8 bits, or the bits of one unfinished step; a byte is taken from the
+// input only when a step needs it. So when the stream ends, `pos` is the first byte after it.
+from "../words" import load64, store64, copyBytes
+from "alphabet" import LENGTH_CODE_ORDER, fixedLiteralLength
+from "decode_table" import Alphabet, buildTable, KIND_SYMBOL, KIND_BASE, KIND_END, KIND_SUB, KIND_BAD,
+    LITERAL_ROOT, DISTANCE_ROOT, PRECODE_ROOT, LITERAL_TABLE, DISTANCE_TABLE, PRECODE_TABLE
+from "window" import Window
+
+/// Why `run` returned.
+export enum Stop: u8 {
+    NeedInput       // the input is used up
+    NeedOutput      // the output is full
+    Done            // the final block ended
+    Corrupt
+}
+
+/// The input `src[pos..n]` and the room `dst[at..cap]` of one call.
+export struct Cursor {
+    src: *u8
+    n: usize
+    pos: usize
+    dst: *u8
+    cap: usize
+    at: usize
+}
+
+enum State: u8 {
+    Header, StoredLength, Stored, DynamicHeader, PrecodeLengths, CodeLengths, Symbol, Distance, Copy, Finished, Broken
+}
+
+define FAST_INPUT = 8        // bytes one refill may read
+define FAST_OUTPUT = 266     // a longest match and the 7 bytes a word copy may write past it
+
+export class BlockDecoder {
+    state: State
+    acc: u64                 // input bits not used yet, the next one lowest
+    cnt: u32
+    final: bool
+    fixedLoaded: bool        // the tables hold the fixed code
+    stored: usize            // bytes left of a stored block
+    matchLength: usize
+    matchDistance: usize
+    literals: u32            // counts of a dynamic header
+    distances: u32
+    precodes: u32
+    index: u32
+    lens: [u8; 320]
+    literalTable: [u32; 1334]
+    distanceTable: [u32; 402]
+    precodeTable: [u32; 128]
+    window: Window
+    reach: usize             // the farthest distance this stream may use
+
+    /// `windowBits` (8 to 15) bounds how far back a distance may reach.
+    fn init(self, windowBits: u32) {
+        self.window = Window(windowBits)
+        self.reach = self.window.size
+        self.lens = [0; 320]
+        self.literalTable = [0; 1334]
+        self.distanceTable = [0; 402]
+        self.precodeTable = [0; 128]
+        self.fixedLoaded = false
+        self.reset()
+    }
+
+    /// Ready for a new stream that knows nothing of the last one.
+    fn reset(self) {
+        self.window.clear()
+        self.nextStream()
+    }
+
+    /// Ready for a new stream whose distances may reach into what was decoded before.
+    fn nextStream(self) {
+        self.reach = self.window.size
+        self.state = State.Header
+        self.acc = 0
+        self.cnt = 0
+        self.final = false
+        self.stored = 0
+        self.matchLength = 0
+    }
+
+    /// True between blocks: after a sync flush of the sender, everything it sent has been written.
+    fn atBlockStart(self) -> bool {
+        return self.state == State.Header && self.cnt == 0
+    }
+
+    /// Lowers how far back a distance may reach, for a stream that names a smaller window.
+    fn limitWindow(self, bits: u32) {
+        local size: usize = (1 as usize) << (bits as usize)
+        if size < self.reach { self.reach = size }
+    }
+
+    /// Decodes until the input or the output of `c` is used up or the stream ends.
+    fn run(self, c: *Cursor) -> Stop {
+        local start: usize = c.at
+        local stop: Stop = self.decode(c, start)
+        if c.at > start { self.window.keep(&c.dst[start], c.at - start) }
+        return stop
+    }
+
+    fn decode(self, c: *Cursor, start: usize) -> Stop {
+        while true {
+            switch self.state {
+                case State.Header {
+                    if !self.need(c, 3) { return Stop.NeedInput }
+                    self.final = (self.acc & 1) != 0
+                    local kind: u64 = (self.acc >> 1) & 3
+                    self.consume(3)
+                    if kind == 0 {
+                        self.consume(self.cnt & 7)
+                        self.state = State.StoredLength
+                    } else if kind == 1 {
+                        self.loadFixed()
+                        self.state = State.Symbol
+                    } else if kind == 2 {
+                        self.state = State.DynamicHeader
+                    } else {
+                        return self.fail()
+                    }
+                }
+                case State.StoredLength {
+                    if !self.need(c, 32) { return Stop.NeedInput }
+                    local length: u64 = self.acc & 0xffff
+                    if length != ((self.acc >> 16) & 0xffff) ^ 0xffff { return self.fail() }
+                    self.consume(32)
+                    self.stored = length as usize
+                    self.state = State.Stored
+                }
+                case State.Stored {
+                    local take: usize = self.stored
+                    if take > c.n - c.pos { take = c.n - c.pos }
+                    if take > c.cap - c.at { take = c.cap - c.at }
+                    if take > 0 {
+                        copyBytes(&c.dst[c.at], &c.src[c.pos], take)
+                        c.pos += take
+                        c.at += take
+                        self.stored -= take
+                    }
+                    if self.stored > 0 { return c.pos == c.n ? Stop.NeedInput : Stop.NeedOutput }
+                    self.endBlock()
+                }
+                case State.DynamicHeader {
+                    if !self.need(c, 14) { return Stop.NeedInput }
+                    self.literals = 257 + (self.acc & 31) as u32
+                    self.distances = 1 + ((self.acc >> 5) & 31) as u32
+                    self.precodes = 4 + ((self.acc >> 10) & 15) as u32
+                    self.consume(14)
+                    if self.literals > 286 || self.distances > 30 { return self.fail() }
+                    for i in 0..19 { self.lens[i] = 0 }
+                    self.index = 0
+                    self.state = State.PrecodeLengths
+                }
+                case State.PrecodeLengths {
+                    while self.index < self.precodes {
+                        if !self.need(c, 3) { return Stop.NeedInput }
+                        self.lens[LENGTH_CODE_ORDER[self.index]] = (self.acc & 7) as u8
+                        self.consume(3)
+                        self.index += 1
+                    }
+                    if !buildTable(Alphabet.Precode, &self.lens[0], 19, PRECODE_ROOT, &self.precodeTable[0], PRECODE_TABLE) {
+                        return self.fail()
+                    }
+                    self.index = 0
+                    self.state = State.CodeLengths
+                }
+                case State.CodeLengths {
+                    local stop: Stop = self.codeLengths(c)
+                    if stop != Stop.Done { return stop }
+                    self.state = State.Symbol
+                }
+                case State.Symbol {
+                    if c.n - c.pos >= FAST_INPUT && c.cap - c.at >= FAST_OUTPUT {
+                        if !self.fast(c, start) { return self.fail() }
+                        continue
+                    }
+                    local found: u32 = 0
+                    local length: u32 = 0
+                    if !self.peek(c, &self.literalTable[0], LITERAL_ROOT, &found, &length) { return Stop.NeedInput }
+                    local kind: u32 = (found >> 12) & 15
+                    if kind == KIND_SYMBOL {
+                        if c.at == c.cap { return Stop.NeedOutput }
+                        c.dst[c.at] = (found >> 16) as u8
+                        c.at += 1
+                        self.consume(length)
+                    } else if kind == KIND_END {
+                        self.consume(length)
+                        self.endBlock()
+                    } else if kind == KIND_BASE {
+                        local extra: u32 = (found >> 8) & 15
+                        if !self.need(c, length + extra) { return Stop.NeedInput }
+                        self.matchLength = (found >> 16) as usize + ((self.acc >> length as u64) & ((1 << extra as u64) - 1)) as usize
+                        self.consume(length + extra)
+                        self.state = State.Distance
+                    } else {
+                        return self.fail()
+                    }
+                }
+                case State.Distance {
+                    local found: u32 = 0
+                    local length: u32 = 0
+                    if !self.peek(c, &self.distanceTable[0], DISTANCE_ROOT, &found, &length) { return Stop.NeedInput }
+                    if ((found >> 12) & 15) != KIND_BASE { return self.fail() }
+                    local extra: u32 = (found >> 8) & 15
+                    if !self.need(c, length + extra) { return Stop.NeedInput }
+                    local distance: usize = (found >> 16) as usize + ((self.acc >> length as u64) & ((1 << extra as u64) - 1)) as usize
+                    self.consume(length + extra)
+                    if distance > self.reach || distance > self.window.held + (c.at - start) { return self.fail() }
+                    self.matchDistance = distance
+                    self.state = State.Copy
+                }
+                case State.Copy {
+                    local take: usize = self.matchLength
+                    if take > c.cap - c.at { take = c.cap - c.at }
+                    self.copyMatch(&c.dst[c.at], c.at - start, self.matchDistance, take)
+                    c.at += take
+                    self.matchLength -= take
+                    if self.matchLength > 0 { return Stop.NeedOutput }
+                    self.state = State.Symbol
+                }
+                case State.Finished { return Stop.Done }
+                case State.Broken { return Stop.Corrupt }
+            }
+        }
+        return Stop.Corrupt
+    }
+
+    fn fail(self) -> Stop {
+        self.state = State.Broken
+        return Stop.Corrupt
+    }
+
+    fn endBlock(self) {
+        if !self.final {
+            self.state = State.Header
+            return
+        }
+        // What is left of the last byte belongs to the stream; the next stream starts on a byte.
+        self.acc = 0
+        self.cnt = 0
+        self.state = State.Finished
+    }
+
+    /// Takes input until `bits` (at most 56) are held; false when it is used up first.
+    @inline fn need(self, c: *Cursor, bits: u32) -> bool {
+        while self.cnt < bits {
+            if c.pos == c.n { return false }
+            self.acc |= (c.src[c.pos] as u64) << (self.cnt as u64)
+            c.pos += 1
+            self.cnt += 8
+        }
+        return true
+    }
+
+    @inline fn consume(self, bits: u32) {
+        self.acc >>= bits as u64
+        self.cnt -= bits
+    }
+
+    /// The entry of the next code and its length, taking only the input it needs and consuming nothing.
+    fn peek(self, c: *Cursor, table: *u32, root: u32, found: *u32, length: *u32) -> bool {
+        while true {
+            local e: u32 = table[(self.acc & ((1 << root as u64) - 1)) as usize]
+            local total: u32 = e & 255
+            local ready: bool = true
+            if ((e >> 12) & 15) == KIND_SUB {
+                ready = self.cnt >= root
+                if ready {
+                    local below: u64 = (self.acc >> root as u64) & ((1 << ((e >> 8) & 15) as u64) - 1)
+                    e = table[(e >> 16) as usize + below as usize]
+                    total = root + (e & 255)
+                }
+            }
+            if ready && total <= self.cnt {
+                *found = e
+                *length = total
+                return true
+            }
+            if !self.need(c, self.cnt + 1) { return false }
+        }
+        return false
+    }
+
+    /// The code lengths of a dynamic block and the two tables they give; `Done` when both are built.
+    fn codeLengths(self, c: *Cursor) -> Stop {
+        local total: u32 = self.literals + self.distances
+        while self.index < total {
+            local found: u32 = 0
+            local length: u32 = 0
+            if !self.peek(c, &self.precodeTable[0], PRECODE_ROOT, &found, &length) { return Stop.NeedInput }
+            if ((found >> 12) & 15) != KIND_SYMBOL { return self.fail() }
+            local symbol: u32 = found >> 16
+            if symbol < 16 {
+                self.consume(length)
+                self.lens[self.index] = symbol as u8
+                self.index += 1
+                continue
+            }
+            local extra: u32 = symbol == 16 ? 2 : symbol == 17 ? 3 : 7
+            if !self.need(c, length + extra) { return Stop.NeedInput }
+            local repeat: u32 = (symbol == 18 ? 11 : 3) + ((self.acc >> length as u64) & ((1 << extra as u64) - 1)) as u32
+            self.consume(length + extra)
+            local value: u8 = 0
+            if symbol == 16 {
+                if self.index == 0 { return self.fail() }
+                value = self.lens[self.index - 1]
+            }
+            if repeat > total - self.index { return self.fail() }
+            for k in 0..repeat { self.lens[self.index + k] = value }
+            self.index += repeat
+        }
+        if self.lens[256] == 0 { return self.fail() }          // a block must be able to end
+        self.fixedLoaded = false
+        if !buildTable(Alphabet.Literal, &self.lens[0], self.literals as usize, LITERAL_ROOT, &self.literalTable[0], LITERAL_TABLE)
+            || !buildTable(Alphabet.Distance, &self.lens[self.literals], self.distances as usize, DISTANCE_ROOT,
+                &self.distanceTable[0], DISTANCE_TABLE) {
+            return self.fail()
+        }
+        return Stop.Done
+    }
+
+    /// The codes of section 3.2.6. They are built once and kept, so a run of fixed blocks costs nothing each.
+    fn loadFixed(self) {
+        if self.fixedLoaded { return }
+        local lens: [u8; 288] = [0; 288]
+        for i in 0..288 as usize { lens[i] = fixedLiteralLength(i) }
+        buildTable(Alphabet.Literal, &lens[0], 288, LITERAL_ROOT, &self.literalTable[0], LITERAL_TABLE)
+        for i in 0..32 as usize { lens[i] = 5 }
+        buildTable(Alphabet.Distance, &lens[0], 32, DISTANCE_ROOT, &self.distanceTable[0], DISTANCE_TABLE)
+        self.fixedLoaded = true
+    }
+
+    /// Writes `n` bytes of a match to `out`, which `produced` bytes of this call precede.
+    fn copyMatch(self, out: *u8, produced: usize, distance: usize, n: usize) {
+        local i: usize = 0
+        if distance > produced {
+            local older: usize = distance - produced
+            i = older < n ? older : n
+            self.window.copy(out, older, i)
+        }
+        local source: *u8 = (out as usize - distance) as *u8
+        while i < n {
+            out[i] = source[i]
+            i += 1
+        }
+    }
+
+    /// Decodes symbols while a whole refill of the input and a longest match of the output fit. False for corrupt data.
+    fn fast(self, c: *Cursor, start: usize) -> bool {
+        local src: *u8 = c.src
+        local dst: *u8 = c.dst
+        local ip: usize = c.pos
+        local at: usize = c.at
+        local acc: u64 = self.acc
+        local cnt: u32 = self.cnt
+        local inputLast: usize = c.n - FAST_INPUT
+        local outputLast: usize = c.cap - FAST_OUTPUT
+        local literals: *u32 = &self.literalTable[0]
+        local distances: *u32 = &self.distanceTable[0]
+        local reach: usize = self.reach
+        local ended: bool = false
+        while ip <= inputLast && at <= outputLast {
+            // At least 56 bits: more than a length, a distance and their extra bits (48) take.
+            acc |= load64(&src[ip]) << (cnt as u64)
+            ip += ((63 - cnt) >> 3) as usize
+            cnt |= 56
+            local e: u32 = literals[(acc & 1023) as usize]
+            if (e & 0xf000) == (KIND_SUB << 12) {
+                acc >>= LITERAL_ROOT as u64
+                cnt -= LITERAL_ROOT
+                e = literals[(e >> 16) as usize + (acc & ((1 << ((e >> 8) & 15) as u64) - 1)) as usize]
+            }
+            acc >>= (e & 255) as u64
+            cnt -= e & 255
+            if (e & 0xf000) == 0 {
+                dst[at] = (e >> 16) as u8
+                at += 1
+                e = literals[(acc & 1023) as usize]
+                if (e & 0xf000) == 0 {
+                    acc >>= (e & 255) as u64
+                    cnt -= e & 255
+                    dst[at] = (e >> 16) as u8
+                    at += 1
+                }
+                continue
+            }
+            if (e & 0xf000) != (KIND_BASE << 12) {
+                if (e & 0xf000) != (KIND_END << 12) { return false }
+                ended = true
+                break
+            }
+            local extra: u32 = (e >> 8) & 15
+            local length: usize = (e >> 16) as usize + (acc & ((1 << extra as u64) - 1)) as usize
+            acc >>= extra as u64
+            cnt -= extra
+            local d: u32 = distances[(acc & 255) as usize]
+            if (d & 0xf000) == (KIND_SUB << 12) {
+                acc >>= DISTANCE_ROOT as u64
+                cnt -= DISTANCE_ROOT
+                d = distances[(d >> 16) as usize + (acc & ((1 << ((d >> 8) & 15) as u64) - 1)) as usize]
+            }
+            if (d & 0xf000) != (KIND_BASE << 12) { return false }
+            acc >>= (d & 255) as u64
+            cnt -= d & 255
+            extra = (d >> 8) & 15
+            local distance: usize = (d >> 16) as usize + (acc & ((1 << extra as u64) - 1)) as usize
+            acc >>= extra as u64
+            cnt -= extra
+            if distance > reach { return false }
+            local produced: usize = at - start
+            local out: *u8 = &dst[at]
+            at += length
+            if distance > produced {
+                if distance - produced > self.window.held { return false }
+                self.copyMatch(out, produced, distance, length)
+                continue
+            }
+            local source: *u8 = (out as usize - distance) as *u8
+            local i: usize = 0
+            if distance >= 8 {
+                while i < length {
+                    store64(&out[i], load64(&source[i]))
+                    i += 8
+                }
+            } else if distance == 1 {
+                local word: u64 = (source[0] as u64) * 0x0101010101010101
+                while i < length {
+                    store64(&out[i], word)
+                    i += 8
+                }
+            } else {
+                while i < length {
+                    out[i] = source[i]
+                    i += 1
+                }
+            }
+        }
+        // Whole bytes that were loaded and not used go back to the input, as far as they came from this call.
+        local back: usize = (cnt >> 3) as usize
+        if back > ip - c.pos { back = ip - c.pos }
+        ip -= back
+        cnt -= (back * 8) as u32
+        self.acc = acc & ((1 << cnt as u64) - 1)
+        self.cnt = cnt
+        c.pos = ip
+        c.at = at
+        if ended { self.endBlock() }
+        return true
+    }
+}

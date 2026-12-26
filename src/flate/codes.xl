@@ -1,0 +1,173 @@
+// The Huffman codes of the encoder: code lengths from frequencies, limited in depth, and the canonical codes of
+// section 3.2.2.
+from "std/testing/assert" import assert
+from "alphabet" import reverseCode
+
+/// Code lengths for `freq[0..n]` (`n` at most 288), none longer than `limit`. Unused symbols get 0, and at least two
+/// symbols get a code, so that the code is complete. The tree is built with the two-queue method over the symbols sorted
+/// by frequency; when it is deeper than `limit` the lengths are clamped and the Kraft sum is restored (the repair of
+/// miniz and zlib).
+export fn codeLengths(freq: *u32, n: usize, limit: usize, lens: *u8) {
+    local order: [u64; 288] = [0; 288]      // frequency above, symbol below: one number to sort by
+    local m: usize = 0
+    for i in 0..n {
+        lens[i] = 0
+        if freq[i] > 0 {
+            order[m] = ((freq[i] as u64) << 16) | (i as u64)
+            m += 1
+        }
+    }
+    if m < 2 {
+        local only: usize = m == 1 ? (order[0] & 0xffff) as usize : 0
+        lens[only] = 1
+        lens[only == 0 ? 1 : 0] = 1
+        return
+    }
+    sortKeys(&order[0], m)
+
+    // Leaves 0..m in weight order, internal nodes m..2m-1 made in weight order.
+    local weight: [u64; 576] = [0; 576]
+    local parent: [u16; 576] = [0; 576]
+    for i in 0..m { weight[i] = order[i] >> 16 }
+    local leaf: usize = 0
+    local node: usize = m
+    local made: usize = m
+    for created in 0..m - 1 {
+        local pair: [usize; 2] = [0; 2]
+        for k in 0..2 {
+            if leaf < m && (node >= made || weight[leaf] <= weight[node]) {
+                pair[k] = leaf
+                leaf += 1
+            } else {
+                pair[k] = node
+                node += 1
+            }
+        }
+        weight[made] = weight[pair[0]] + weight[pair[1]]
+        parent[pair[0]] = made as u16
+        parent[pair[1]] = made as u16
+        made += 1
+    }
+    local depth: [u16; 576] = [0; 576]
+    local count: [u32; 16] = [0; 16]
+    local at: usize = made - 1
+    while at > 0 {
+        at -= 1
+        depth[at] = depth[parent[at]] + 1
+        if at < m { count[depth[at] as usize > limit ? limit : depth[at] as usize] += 1 }
+    }
+
+    local total: u64 = 0
+    for len in 1..limit + 1 { total += (count[len] as u64) << ((limit - len) as u64) }
+    while total > (1 as u64) << (limit as u64) {
+        count[limit] -= 1
+        local len: usize = limit - 1
+        while len > 0 && count[len] == 0 { len -= 1 }
+        count[len] -= 1
+        count[len + 1] += 2
+        total -= 1
+    }
+    // The rarest symbols get the longest codes.
+    local next: usize = 0
+    local len: usize = limit
+    while len > 0 {
+        for k in 0..count[len] {
+            lens[(order[next] & 0xffff) as usize] = len as u8
+            next += 1
+        }
+        len -= 1
+    }
+}
+
+/// Sorts `keys[0..n]` upwards (shell sort: no allocation, and the keys are all different).
+fn sortKeys(keys: *u64, n: usize) {
+    local gaps: [usize; 6] = [132, 57, 23, 10, 4, 1]
+    for g in gaps {
+        local gap: usize = *g
+        for i in gap..n {
+            local key: u64 = keys[i]
+            local j: usize = i
+            while j >= gap && keys[j - gap] > key {
+                keys[j] = keys[j - gap]
+                j -= gap
+            }
+            keys[j] = key
+        }
+    }
+}
+
+/// The canonical codes of `lens[0..n]`, each bit-reversed, ready to be written from the lowest bit.
+export fn canonicalCodes(lens: *u8, n: usize, codes: *u16) {
+    local count: [u32; 16] = [0; 16]
+    for i in 0..n { count[lens[i] & 15] += 1 }
+    count[0] = 0
+    local next: [u32; 16] = [0; 16]
+    local code: u32 = 0
+    for len in 1..16 {
+        code = (code + count[len - 1]) << 1
+        next[len] = code
+    }
+    for i in 0..n {
+        local len: u32 = (lens[i] & 15) as u32
+        if len == 0 {
+            codes[i] = 0
+            continue
+        }
+        codes[i] = reverseCode(next[len], len) as u16
+        next[len] += 1
+    }
+}
+
+#if test
+/// The Kraft sum in units of 2^-15: 32768 for a complete code.
+fn kraft(lens: *u8, n: usize) -> u32 {
+    local sum: u32 = 0
+    for i in 0..n { if lens[i] > 0 { sum += 32768 >> lens[i] as u32 } }
+    return sum
+}
+
+@test fn lengthsAreACompleteCodeWithinTheLimit() {
+    local freq: [u32; 288] = [0; 288]
+    local lens: [u8; 288] = [0; 288]
+    local state: u32 = 7
+    for round in 0..400 {
+        local n: usize = 2 + round as usize % 285
+        local limit: usize = n <= 19 && (round & 1) == 0 ? 7 : 15
+        for i in 0..n {
+            state = state * 1664525 + 1013904223
+            freq[i] = (state >> 8) % 4 == 0 ? 0 : (state >> 8) >> (state % 24)
+        }
+        codeLengths(&freq[0], n, limit, &lens[0])
+        assert!(kraft(&lens[0], n) == 32768)
+        for i in 0..n {
+            assert!(lens[i] as usize <= limit)
+            if freq[i] > 0 { assert!(lens[i] > 0) }
+        }
+    }
+}
+
+// Fibonacci frequencies make the deepest tree there is: the limit has to be enforced.
+@test fn aDeepTreeIsCutAtTheLimit() {
+    local freq: [u32; 40] = [0; 40]
+    freq[0] = 1
+    freq[1] = 1
+    for i in 2..40 as usize { freq[i] = freq[i - 1] + freq[i - 2] }
+    local lens: [u8; 40] = [0; 40]
+    for limit in [7, 15] {
+        local n: usize = *limit == 7 ? 19 : 40
+        codeLengths(&freq[0], n, *limit as usize, &lens[0])
+        assert!(kraft(&lens[0], n) == 32768)
+        for i in 0..n { assert!(lens[i] > 0 && lens[i] as usize <= *limit as usize) }
+    }
+}
+
+@test fn fewerThanTwoSymbolsStillMakeAFullCode() {
+    local freq: [u32; 30] = [0; 30]
+    local lens: [u8; 30] = [0; 30]
+    codeLengths(&freq[0], 30, 15, &lens[0])
+    assert!(lens[0] == 1 && lens[1] == 1 && kraft(&lens[0], 30) == 32768)
+    freq[5] = 9
+    codeLengths(&freq[0], 30, 15, &lens[0])
+    assert!(lens[5] == 1 && lens[0] == 1 && kraft(&lens[0], 30) == 32768)
+}
+#endif

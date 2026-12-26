@@ -1,0 +1,218 @@
+// The lookup tables of the decoder: a canonical Huffman code (section 3.2.2) as a root table indexed by the next
+// `rootBits` input bits, with a subtable for each prefix of longer codes. It also says which code sets are valid.
+//
+// An entry is a u32: bits 0..7 the bits it consumes, 8..11 the extra bits after the code, 12..15 what it is, 16..31 the
+// value (a literal, a base length or distance, or the offset of a subtable).
+from "std/testing/assert" import assert
+from "alphabet" import LENGTH_BASE, LENGTH_EXTRA, DISTANCE_BASE, DISTANCE_EXTRA, reverseCode
+
+export const KIND_SYMBOL: u32 = 0      // a literal byte, or a code-length symbol
+export const KIND_BASE: u32 = 1        // a length or a distance: value + the extra bits
+export const KIND_END: u32 = 2         // end of block
+export const KIND_SUB: u32 = 3         // look further: value is the offset, extra the bits of the subtable
+export const KIND_BAD: u32 = 4         // no code, or a symbol that must not occur
+
+export const LITERAL_ROOT: u32 = 10
+export const DISTANCE_ROOT: u32 = 8
+export const PRECODE_ROOT: u32 = 7
+
+/// Room for the largest tables: with these root sizes zlib's `enough` gives 1334 and 402 entries.
+export const LITERAL_TABLE: usize = 1334
+export const DISTANCE_TABLE: usize = 402
+export const PRECODE_TABLE: usize = 128
+
+/// What the symbols of a code mean.
+export enum Alphabet: u8 { Precode, Literal, Distance }
+
+fn entry(kind: u32, value: u32, extra: u32) -> u32 {
+    return (value << 16) | (kind << 12) | (extra << 8)
+}
+
+/// The entry of `sym`, without the bits it consumes.
+fn meaning(alphabet: Alphabet, sym: usize) -> u32 {
+    switch alphabet {
+        case Alphabet.Precode { return entry(KIND_SYMBOL, sym as u32, 0) }
+        case Alphabet.Literal {
+            if sym < 256 { return entry(KIND_SYMBOL, sym as u32, 0) }
+            if sym == 256 { return entry(KIND_END, 0, 0) }
+            if sym > 285 { return entry(KIND_BAD, 0, 0) }
+            return entry(KIND_BASE, LENGTH_BASE[sym - 257] as u32, LENGTH_EXTRA[sym - 257] as u32)
+        }
+        case Alphabet.Distance {
+            if sym >= 30 { return entry(KIND_BAD, 0, 0) }
+            return entry(KIND_BASE, DISTANCE_BASE[sym] as u32, DISTANCE_EXTRA[sym] as u32)
+        }
+    }
+}
+
+/// Builds the table of the code with the lengths `lens[0..n]`, none above 15, `n` at most 288. False when the lengths
+/// are no code this package accepts: over-subscribed, or incomplete. As zlib, an incomplete literal or distance code is
+/// accepted when it is one code of one bit, and a distance code may be empty. `cap` is the room of `table`.
+export fn buildTable(alphabet: Alphabet, lens: *u8, n: usize, rootBits: u32, table: *u32, cap: usize) -> bool {
+    local count: [u32; 16] = [0; 16]
+    for i in 0..n { count[lens[i] & 15] += 1 }
+    local longest: u32 = 15
+    while longest > 0 && count[longest] == 0 { longest -= 1 }
+    local rootSize: usize = (1 as usize) << (rootBits as usize)
+    for i in 0..rootSize { table[i] = entry(KIND_BAD, 0, 0) | 1 }
+    if longest == 0 { return alphabet == Alphabet.Distance }
+    local left: i32 = 1
+    for len in 1..16 {
+        left = left * 2 - (count[len] as i32)
+        if left < 0 { return false }
+    }
+    if left > 0 && (alphabet == Alphabet.Precode || longest != 1) { return false }
+
+    local next: [u32; 16] = [0; 16]
+    local code: u32 = 0
+    count[0] = 0
+    for len in 1..16 {
+        code = (code + count[len - 1]) << 1
+        next[len] = code
+    }
+    local reversed: [u16; 288] = [0; 288]
+    for i in 0..n {
+        local len: u32 = (lens[i] & 15) as u32
+        if len == 0 { continue }
+        reversed[i] = reverseCode(next[len], len) as u16
+        next[len] += 1
+    }
+
+    // The bits of the subtable that each root prefix needs: those of its longest code.
+    local below: [u8; 1024] = [0; 1024]
+    local rootMask: u32 = (rootSize - 1) as u32
+    if longest > rootBits {
+        for i in 0..n {
+            local len: u32 = (lens[i] & 15) as u32
+            if len <= rootBits { continue }
+            local prefix: u32 = (reversed[i] as u32) & rootMask
+            if len - rootBits > below[prefix] as u32 { below[prefix] = (len - rootBits) as u8 }
+        }
+    }
+
+    local used: usize = rootSize
+    for i in 0..n {
+        local len: u32 = (lens[i] & 15) as u32
+        if len == 0 { continue }
+        local rev: u32 = reversed[i] as u32
+        local found: u32 = meaning(alphabet, i)
+        if len <= rootBits {
+            local at: usize = rev as usize
+            while at < rootSize {
+                table[at] = found | len
+                at += (1 as usize) << (len as usize)
+            }
+            continue
+        }
+        local prefix: usize = (rev & rootMask) as usize
+        local bits: u32 = below[prefix] as u32
+        local size: usize = (1 as usize) << (bits as usize)
+        if ((table[prefix] >> 12) & 15) != KIND_SUB {
+            if used + size > cap { return false }
+            table[prefix] = entry(KIND_SUB, used as u32, bits) | rootBits
+            for k in 0..size { table[used + k] = entry(KIND_BAD, 0, 0) | 1 }
+            used += size
+        }
+        local offset: usize = (table[prefix] >> 16) as usize
+        local at: usize = (rev >> rootBits) as usize
+        while at < size {
+            table[offset + at] = found | (len - rootBits)
+            at += (1 as usize) << ((len - rootBits) as usize)
+        }
+    }
+    return true
+}
+
+#if test
+/// The kind and value that the table gives for a code, read as the decoder reads it, and the bits it takes.
+fn look(table: *u32, rootBits: u32, code: u32, len: u32) -> (u32, u32, u32) {
+    local bits: u32 = reverseCode(code, len)
+    local e: u32 = table[bits & ((1 << rootBits) - 1)]
+    local taken: u32 = 0
+    if ((e >> 12) & 15) == KIND_SUB {
+        taken = rootBits
+        e = table[(e >> 16) + ((bits >> rootBits) & ((1 << ((e >> 8) & 15)) - 1))]
+    }
+    return ((e >> 12) & 15, e >> 16, taken + (e & 255))
+}
+
+fn builds(alphabet: Alphabet, given: str, root: u32) -> bool {
+    local lens: [u8; 288] = [0; 288]
+    for i in 0..given.len { lens[i] = given[i] - b'0' }
+    local table: [u32; 1334] = [0; 1334]
+    return buildTable(alphabet, &lens[0], given.len, root, &table[0], LITERAL_TABLE)
+}
+
+@test fn anOverSubscribedSetIsRefused() {
+    for alphabet in [Alphabet.Precode, Alphabet.Literal, Alphabet.Distance] {
+        assert!(!builds(*alphabet, "111", 7))
+        assert!(!builds(*alphabet, "1222", 7))
+        assert!(builds(*alphabet, "122", 7))
+    }
+}
+
+@test fn anIncompleteSetIsRefusedExceptOneCodeOfOneBit() {
+    assert!(builds(Alphabet.Literal, "1", 7) && builds(Alphabet.Distance, "01", 7))
+    assert!(!builds(Alphabet.Precode, "1", 7))
+    for alphabet in [Alphabet.Precode, Alphabet.Literal, Alphabet.Distance] {
+        assert!(!builds(*alphabet, "2", 7))
+        assert!(!builds(*alphabet, "12", 7))
+        assert!(!builds(*alphabet, "333", 7))
+    }
+}
+
+@test fn onlyADistanceCodeMayBeEmpty() {
+    assert!(builds(Alphabet.Distance, "000", 8))
+    assert!(!builds(Alphabet.Literal, "000", 10) && !builds(Alphabet.Precode, "000", 7))
+}
+
+// The deepest codes: one of each length 1..14 and two of 15, so that all but the first few need a subtable.
+@test fn codesLongerThanTheRootAreFound() {
+    local lens: [u8; 288] = [0; 288]
+    for i in 0..15 { lens[i] = (i + 1) as u8 }
+    lens[15] = 15
+    local table: [u32; 1334] = [0; 1334]
+    assert!(buildTable(Alphabet.Literal, &lens[0], 16, 7, &table[0], LITERAL_TABLE))
+    local code: u32 = 0
+    for i in 0..16 {
+        local len: u32 = lens[i] as u32
+        local (kind, value, taken) = look(&table[0], 7, code, len)
+        assert!(kind == KIND_SYMBOL && value == i as u32 && taken == len)
+        if i < 15 { code = (code + 1) << (lens[i + 1] as u32 - len) }
+    }
+}
+
+@test fn theReservedSymbolsAreBad() {
+    local lens: [u8; 288] = [0; 288]
+    for i in 0..288 as usize { lens[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8 }
+    local table: [u32; 1334] = [0; 1334]
+    assert!(buildTable(Alphabet.Literal, &lens[0], 288, 10, &table[0], LITERAL_TABLE))
+    local (kind, _, taken) = look(&table[0], 10, 0b11000110, 8)       // symbol 286
+    assert!(kind == KIND_BAD && taken == 8)
+}
+
+// Every length of a full 286-symbol set, the shape that needs the most subtable entries, stays within the room.
+@test fn theLargestTableFits() {
+    local lens: [u8; 288] = [0; 288]
+    local state: u32 = 12345
+    for round in 0..2000 {
+        // A random full code: start with one code of length 0 and split the shortest or a random leaf.
+        local leaves: usize = 1
+        lens[0] = 0
+        local want: usize = 2 + (round % 285) as usize
+        while leaves < want {
+            state = state * 1664525 + 1013904223
+            local pick: usize = (state >> 8) as usize % leaves
+            if lens[pick] == 15 { pick = 0 }
+            while lens[pick] == 15 { pick += 1 }
+            lens[pick] += 1
+            lens[leaves] = lens[pick]
+            leaves += 1
+        }
+        local table: [u32; 1334] = [0; 1334]
+        assert!(buildTable(Alphabet.Literal, &lens[0], leaves, 10, &table[0], LITERAL_TABLE))
+        local small: [u32; 402] = [0; 402]
+        if leaves <= 30 { assert!(buildTable(Alphabet.Distance, &lens[0], leaves, 8, &small[0], DISTANCE_TABLE)) }
+    }
+}
+#endif

@@ -1,0 +1,205 @@
+// The window of the encoder and the search for earlier copies in it (LZ77, section 4): chains of positions that start
+// with the same three bytes.
+//
+// Positions are counted from the start of all input, modulo 2^32, so nothing has to be rewritten when the buffer moves
+// or the history is dropped: an entry that is too old is too far. A candidate is only used after its bytes are compared,
+// so a wrong entry can cost ratio and never correctness.
+from "std/mem/mem" import allocate, free
+from "std/math/bits" import trailingZeros
+from "std/testing/assert" import assert
+from "../words" import load32, load64, copyBytes
+from "alphabet" import MAX_MATCH
+
+define PADDING = 8          // bytes after the data that a word compare or a hash may read
+define LEAST_BUFFER = 4096
+
+export struct Match {
+    length: usize
+    distance: usize
+}
+
+export class Matcher {
+    data: *u8           // `size` bytes and the padding
+    size: usize
+    window: usize       // the farthest distance, a power of two
+    head: *u32          // the newest position of each hash
+    previous: *u16      // by position modulo `window`: how far back the next one of the chain is, 0 for none
+    hashShift: u32
+    hashSize: usize
+    base: u32           // the position of data[0]
+    fill: usize         // bytes in `data`
+    at: usize           // the next byte to encode
+    first: u32          // no match may start before this position
+
+    fn init(self, windowBits: u32) {
+        self.window = (1 as usize) << (windowBits as usize)
+        self.size = self.window * 2 < LEAST_BUFFER ? LEAST_BUFFER : self.window * 2
+        local hashBits: u32 = windowBits + 3 > 15 ? 15 : windowBits + 3
+        self.hashShift = 32 - hashBits
+        self.hashSize = (1 as usize) << (hashBits as usize)
+        self.data = allocate(self.size + PADDING, 8) as *u8
+        self.head = allocate(self.hashSize * 4, 4) as *u32
+        self.previous = allocate(self.window * 2, 2) as *u16
+        // Only the heads need a value. A chain link is read for a position that was inserted, and so written, and a byte
+        // past the input only where a compare or a hash cuts it off.
+        local words: *u64 = self.head as *u64
+        for i in 0..self.hashSize / 2 { words[i] = 0 }
+        self.base = 1       // position 0 is what an empty entry holds
+        self.fill = 0
+        self.at = 0
+        self.first = 1
+    }
+
+    fn drop(self) {
+        if self.data != nil { free(self.data as *void) }
+        if self.head != nil { free(self.head as *void) }
+        if self.previous != nil { free(self.previous as *void) }
+    }
+
+    /// Drops the window and the history, at no cost in the tables.
+    fn reset(self) {
+        self.base += self.fill as u32
+        self.fill = 0
+        self.at = 0
+        self.first = self.base
+    }
+
+    /// Later matches do not reach behind the next byte.
+    fn dropHistory(self) {
+        self.first = self.base + self.at as u32
+    }
+
+    /// Takes as much of `src[0..n]` as fits; the count.
+    fn append(self, src: *u8, n: usize) -> usize {
+        local take: usize = self.size - self.fill
+        if take > n { take = n }
+        if take > 0 { copyBytes(&self.data[self.fill], src, take) }
+        self.fill += take
+        return take
+    }
+
+    /// Moves the window to the front, which makes room. Gives the count of bytes that left. Only when the buffer is full
+    /// and `at` is near its end.
+    fn slide(self) -> usize {
+        // A small window keeps more than it can refer to, so that a block's bytes are still there to be stored.
+        local keep: usize = self.window < LEAST_BUFFER / 2 ? LEAST_BUFFER / 2 : self.window
+        if keep > self.at { keep = self.at }
+        local out: usize = self.at - keep
+        if out == 0 { return 0 }
+        if out >= 8 {
+            copyBytes(self.data, &self.data[out], self.fill - out)
+        } else {
+            for i in 0..self.fill - out { self.data[i] = self.data[i + out] }
+        }
+        self.fill -= out
+        self.at -= out
+        self.base += out as u32
+        return out
+    }
+
+    @inline fn hash(self, i: usize) -> usize {
+        return (((load32(&self.data[i]) & 0xffffff) * 0x9e3779b1) >> self.hashShift) as usize
+    }
+
+    /// Adds the position `i`, whose three bytes are in the buffer. Gives the distance to the one before it with the same
+    /// hash, 0 when there is none within the window.
+    @inline fn insert(self, i: usize) -> usize {
+        local h: usize = self.hash(i)
+        local position: u32 = self.base + i as u32
+        local back: u32 = position - self.head[h]
+        if back as usize > self.window { back = 0 }
+        self.previous[position as usize & (self.window - 1)] = back as u16
+        self.head[h] = position
+        return back as usize
+    }
+
+    /// The longest match for the bytes at `i` that is longer than `above`, among at most `chain` candidates, starting
+    /// `distance` back. It stops at `nice` bytes. A length of 0 is none. `most` is at least `above + 1`.
+    fn longest(self, i: usize, distance: usize, above: usize, most: usize, chain: usize, nice: usize) -> Match {
+        local found = Match { length: 0, distance: 0 }
+        local position: u32 = self.base + i as u32
+        local reach: usize = (position - self.first) as usize
+        if reach > self.window { reach = self.window }
+        if reach > i { reach = i }
+        local best: usize = above
+        local back: usize = distance
+        local tries: usize = chain
+        local here: *u8 = &self.data[i]
+        // A longer match has the same bytes up to the one after the best one so far: four of them ending there are one
+        // compare that turns most candidates away. Three, at the start, while a match of 3 is still wanted.
+        local tail: usize = best >= 3 ? best - 3 : 0
+        local mask: u32 = best >= 3 ? 0xffffffff : 0xffffff
+        local want: u32 = load32(&here[tail])
+        while back != 0 && back <= reach && tries > 0 {
+            local there: *u8 = &self.data[i - back]
+            if ((load32(&there[tail]) ^ want) & mask) == 0 {
+                local length: usize = common(there, here, most)
+                if length > best {
+                    best = length
+                    found.length = length
+                    found.distance = back
+                    if length >= nice || length >= most { break }
+                    if best >= 3 {
+                        tail = best - 3
+                        mask = 0xffffffff
+                        want = load32(&here[tail])
+                    }
+                }
+            }
+            local step: usize = self.previous[(position - back as u32) as usize & (self.window - 1)] as usize
+            if step == 0 { break }
+            back += step
+            tries -= 1
+        }
+        return found
+    }
+}
+
+/// How many of the first `most` bytes of `a` and `b` are equal.
+@inline fn common(a: *u8, b: *u8, most: usize) -> usize {
+    local n: usize = 0
+    while n < most {
+        local differ: u64 = load64(&a[n]) ^ load64(&b[n])
+        if differ != 0 {
+            n += trailingZeros(differ) as usize >> 3
+            return n < most ? n : most
+        }
+        n += 8
+    }
+    return most
+}
+
+#if test
+/// The match at the end of `before` for `after`.
+fn search(windowBits: u32, before: str, after: str) -> Match {
+    local m = Matcher(windowBits)
+    m.append(before.ptr, before.len)
+    m.append(after.ptr, after.len)
+    local back: usize = 0
+    for i in 0..before.len + 1 {
+        if i + 3 <= m.fill { back = m.insert(i) }
+    }
+    return m.longest(before.len, back, 2, after.len < MAX_MATCH ? after.len : MAX_MATCH, 100, 258)
+}
+
+@test fn theLongestEarlierCopyIsFound() {
+    local found = search(15, "hello world, help! hello there ", "hello world")
+    assert!(found.length == 11 && found.distance == 31)
+    assert!(search(15, "abc", "xyz").length == 0)
+    assert!(search(15, "aaaaaaaaaa", "aaaa").distance == 1)
+}
+
+@test fn aMatchNeverReachesPastTheWindow() {
+    assert!(search(15, "needle", "needle").length == 6)
+    local m = Matcher(8)
+    m.append("needle".ptr, 6)
+    for i in 0..300 {
+        local c: u8 = (i % 251) as u8
+        m.append(&c, 1)
+    }
+    m.append("needle".ptr, 6)
+    for i in 0..306 as usize { m.insert(i) }
+    local back = m.insert(306)
+    assert!(m.longest(306, back, 2, 6, 100, 258).length == 0)
+}
+#endif

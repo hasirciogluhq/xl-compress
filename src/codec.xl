@@ -1,0 +1,43 @@
+// What every codec of the package shares: how a stream is framed, when its output is flushed, how far a call got and
+// why data is refused. A new codec adds its own decoder and encoder and uses these.
+
+/// The framing of a DEFLATE stream.
+export enum Format: u8 {
+    Raw        // RFC 1951, no header and no checksum
+    Zlib       // RFC 1950, a 2-byte header and Adler-32
+    Gzip       // RFC 1952, a header with optional fields, CRC-32 and length
+}
+
+/// What the encoder does with the input it has been given.
+export enum Flush: u8 {
+    None       // keep what gives a better ratio
+    Sync       // send everything taken so far and end on a byte boundary (00 00 ff ff)
+    Full       // as Sync, and later data does not refer back to earlier data
+    Finish     // end the stream and write the trailer
+}
+
+/// Why a call returned.
+export enum Status: u8 {
+    NeedInput      // all input was taken and everything that could be written was written
+    NeedOutput     // the room given is used up and more output is waiting: call again with the input not used
+    Done           // the stream ended
+}
+
+/// How far one call got.
+export struct Progress {
+    used: usize      // bytes taken from the input
+    made: usize      // bytes appended to the output
+    status: Status
+}
+
+/// Why data could not be decoded.
+export enum DecodeError: u8 {
+    Truncated      // the input ends inside the stream
+    Corrupt        // a header, block, code, length or distance that is not valid
+    Checksum       // the CRC-32, Adler-32, length or header CRC does not match
+    Limit          // the output would be larger than the caller allows
+    Unsupported    // a valid stream this package does not read: a preset dictionary, another method
+}
+
+/// "No bound" for a size.
+export const UNLIMITED: usize = ~(0 as usize)

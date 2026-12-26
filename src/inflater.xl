@@ -1,0 +1,899 @@
+// The streaming decoder of raw DEFLATE, zlib and gzip: the header, the blocks, the trailer and the limits.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/checksum" import crc32Update, adler32Update
+from "codec" import Format, Status, Progress, DecodeError, UNLIMITED
+from "container/gzip_header" import GzipHeader, GzipHeaderReader, HeaderState
+from "flate/inflate" import BlockDecoder, Cursor, Stop
+
+define OUTPUT_LEAST = 1024       // the bounds of one step of output growth
+define OUTPUT_MOST = 262144
+
+/// What an `Inflater` accepts. `inflateSettings` gives the defaults.
+export struct InflateSettings {
+    format: Format
+    windowBits: u32        // 8 to 15: a distance or a zlib header beyond 2^windowBits is corrupt
+    limit: usize           // the most bytes a stream may decode to
+    allMembers: bool       // gzip: members that follow each other are one stream
+    fieldLimit: usize      // gzip: the most bytes kept of the name, the comment and the extra field
+}
+
+/// The defaults: a 32 KiB window, no limit, every gzip member, header fields of up to 65535 bytes.
+export fn inflateSettings(format: Format) -> InflateSettings {
+    return InflateSettings { format: format, windowBits: 15, limit: UNLIMITED, allMembers: true, fieldLimit: 65535 }
+}
+
+enum Part: u8 {
+    Header
+    Body
+    Trailer
+    Between     // after a gzip member, where another may start
+    Ended
+    Failed
+}
+
+/// Decodes a stream given in pieces of any size into pieces of a bounded size. It holds the window (up to 32 KiB) and
+/// its tables, and no input. After an error it gives the same error until it is reset.
+export class Inflater {
+    settings: InflateSettings
+    part: Part
+    failure: DecodeError
+    blocks: BlockDecoder
+    members: GzipHeaderReader
+    check: u32             // CRC-32 or Adler-32 of the output of this member
+    size: u32              // its length modulo 2^32
+    left: usize            // bytes that may still come out
+    frame: [u8; 8]         // the zlib header or a trailer that is being collected
+    have: usize
+
+    fn init(self, settings: InflateSettings) {
+        self.settings = settings
+        if self.settings.windowBits < 8 { self.settings.windowBits = 8 }
+        if self.settings.windowBits > 15 { self.settings.windowBits = 15 }
+        self.blocks = BlockDecoder(self.settings.windowBits)
+        self.members = GzipHeaderReader(settings.fieldLimit)
+        self.failure = DecodeError.Corrupt
+        self.frame = [0; 8]
+        self.reset()
+    }
+
+    /// Ready for a new stream, with nothing kept of the last one and the limit of the settings.
+    fn reset(self) {
+        self.blocks.reset()
+        self.left = self.settings.limit
+        self.begin()
+    }
+
+    /// Ready for a new stream whose distances may reach into what was decoded before: permessage-deflate with context
+    /// takeover after a message that ended with a final block.
+    fn resetKeepWindow(self) {
+        self.blocks.nextStream()
+        self.left = self.settings.limit
+        self.begin()
+    }
+
+    fn begin(self) {
+        self.part = self.settings.format == Format.Raw ? Part.Body : Part.Header
+        self.members.reset()
+        self.check = self.settings.format == Format.Zlib ? 1 : 0
+        self.size = 0
+        self.have = 0
+    }
+
+    /// From now on at most `n` more bytes come out; the call that would pass it gives `Limit`.
+    fn setLimit(self, n: usize) {
+        self.left = n
+    }
+
+    /// The header of the gzip member that is being read or was read last.
+    fn header(self) -> *GzipHeader {
+        return &self.members.header
+    }
+
+    /// True between two blocks on a byte boundary: everything up to a sync flush of the sender has been given out.
+    fn isAtBlockStart(self) -> bool {
+        return self.part == Part.Body && self.blocks.atBlockStart()
+    }
+
+    /// Tells a complete stream from a cut one. To be asked when the input has ended: `None` when the stream is whole.
+    fn finish(self) -> Option<DecodeError> {
+        if self.part == Part.Failed { return Option.Some(self.failure) }
+        if self.part == Part.Ended || self.part == Part.Between { return Option.None }
+        return Option.Some(DecodeError.Truncated)
+    }
+
+    /// Decodes from `input` and appends at most `room` bytes to `out`.
+    ///
+    /// `used` of the result says how much of `input` was taken; what is left is given again after `NeedOutput`. After
+    /// `Done` it belongs to the caller: what follows the stream. With `allMembers` a gzip stream is `Done` after each
+    /// member and goes on when the next input starts with a gzip magic number. On an error `out` holds what was decoded
+    /// before it was found, which is not to be trusted.
+    fn read(self, input: str, out: *String, room: usize) -> Result<Progress, DecodeError> {
+        local pos: usize = 0
+        local made: usize = 0
+        while true {
+            switch self.part {
+                case Part.Header {
+                    switch self.readHeader(input, &pos) {
+                        case Option.Some(error) { return self.fail(error) }
+                        case Option.None { }
+                    }
+                    if self.part == Part.Header { return progress(pos, made, Status.NeedInput) }
+                }
+                case Part.Body {
+                    local stop: Stop = Stop.NeedInput
+                    switch self.readBlocks(input, &pos, out, room, &made) {
+                        case Result.Ok(s) { stop = s }
+                        case Result.Err(error) { return self.fail(error) }
+                    }
+                    if stop == Stop.NeedInput { return progress(pos, made, Status.NeedInput) }
+                    if stop == Stop.NeedOutput { return progress(pos, made, Status.NeedOutput) }
+                    self.part = self.settings.format == Format.Raw ? Part.Ended : Part.Trailer
+                    self.have = 0
+                }
+                case Part.Trailer {
+                    local want: usize = self.settings.format == Format.Zlib ? 4 : 8
+                    while self.have < want {
+                        if pos == input.len { return progress(pos, made, Status.NeedInput) }
+                        self.frame[self.have] = input[pos]
+                        self.have += 1
+                        pos += 1
+                    }
+                    if !self.trailerMatches() { return self.fail(DecodeError.Checksum) }
+                    self.part = self.settings.format == Format.Gzip && self.settings.allMembers ? Part.Between : Part.Ended
+                }
+                case Part.Between {
+                    if pos == input.len || input[pos] != 0x1f { return progress(pos, made, Status.Done) }
+                    self.blocks.reset()
+                    self.begin()
+                }
+                case Part.Ended { return progress(pos, made, Status.Done) }
+                case Part.Failed { return Result.Err(self.failure) }
+            }
+        }
+        return Result.Err(self.failure)
+    }
+
+    fn fail(self, error: DecodeError) -> Result<Progress, DecodeError> {
+        self.part = Part.Failed
+        self.failure = error
+        return Result.Err(error)
+    }
+
+    /// Takes the header from `input`; moves on to the body when it is complete.
+    fn readHeader(self, input: str, pos: *usize) -> Option<DecodeError> {
+        if self.settings.format == Format.Gzip {
+            switch self.members.read(input.ptr, input.len, pos) {
+                case HeaderState.More { }
+                case HeaderState.Complete { self.part = Part.Body }
+                case HeaderState.Corrupt { return Option.Some(DecodeError.Corrupt) }
+                case HeaderState.Unsupported { return Option.Some(DecodeError.Unsupported) }
+                case HeaderState.Checksum { return Option.Some(DecodeError.Checksum) }
+                case HeaderState.Limit { return Option.Some(DecodeError.Limit) }
+            }
+            return Option.None
+        }
+        while self.have < 2 {
+            if *pos == input.len { return Option.None }
+            self.frame[self.have] = input[*pos]
+            self.have += 1
+            *pos += 1
+        }
+        local method: u32 = self.frame[0] as u32
+        local flags: u32 = self.frame[1] as u32
+        if (method & 15) != 8 { return Option.Some(DecodeError.Unsupported) }
+        local bits: u32 = (method >> 4) + 8
+        if bits > self.settings.windowBits || ((method << 8) | flags) % 31 != 0 { return Option.Some(DecodeError.Corrupt) }
+        if (flags & 0x20) != 0 { return Option.Some(DecodeError.Unsupported) }        // a preset dictionary
+        self.blocks.limitWindow(bits)
+        self.part = Part.Body
+        return Option.None
+    }
+
+    /// Runs the block decoder, growing `out` in steps, until the input, the room or the stream ends.
+    fn readBlocks(self, input: str, pos: *usize, out: *String, room: usize, made: *usize) -> Result<Stop, DecodeError> {
+        while true {
+            local want: usize = room - *made
+            if want > self.left { want = self.left }
+            local spare: usize = out.cap - out.len
+            if spare < want {
+                // Room for what the rest of the input may give, within bounds: not the whole of a huge `want`.
+                local more: usize = (input.len - *pos) > OUTPUT_MOST / 4 ? OUTPUT_MOST : (input.len - *pos) * 4
+                if more < OUTPUT_LEAST { more = OUTPUT_LEAST }
+                if more > want { more = want }
+                if spare < more { out.reserve(out.len + more) }
+                spare = out.cap - out.len
+            }
+            local cap: usize = spare < want ? spare : want
+            local c = Cursor { src: input.ptr, n: input.len, pos: *pos, dst: (out.ptr as usize + out.len) as *u8,
+                cap: cap, at: 0 }
+            local stop: Stop = self.blocks.run(&c)
+            *pos = c.pos
+            if c.at > 0 {
+                self.account(c.dst, c.at)
+                out.len += c.at
+                *made += c.at
+                self.left -= c.at
+            }
+            if out.cap > 0 { out.ptr[out.len] = 0 }
+            if stop == Stop.Corrupt { return Result.Err(DecodeError.Corrupt) }
+            if stop != Stop.NeedOutput { return Result.Ok(stop) }
+            if cap < want { continue }          // the String was full, not the caller's room
+            // The output is full and more is waiting: over the limit when nothing may come out any more.
+            if self.left == 0 { return Result.Err(DecodeError.Limit) }
+            return Result.Ok(stop)
+        }
+        return Result.Ok(Stop.NeedOutput)
+    }
+
+    /// Adds `data[0..n]` to the checksum and the length.
+    fn account(self, data: *u8, n: usize) {
+        if self.settings.format == Format.Gzip {
+            self.check = crc32Update(self.check, data, n)
+            self.size += (n & 0xffffffff) as u32
+        } else if self.settings.format == Format.Zlib {
+            self.check = adler32Update(self.check, data, n)
+        }
+    }
+
+    fn trailerMatches(self) -> bool {
+        local first: u32 = 0
+        local second: u32 = 0
+        if self.settings.format == Format.Zlib {
+            for i in 0..4 as usize { first = (first << 8) | self.frame[i] as u32 }
+            return first == self.check
+        }
+        for i in 0..4 as usize {
+            first |= (self.frame[i] as u32) << (8 * i) as u32
+            second |= (self.frame[4 + i] as u32) << (8 * i) as u32
+        }
+        return first == self.check && second == self.size
+    }
+}
+
+fn progress(used: usize, made: usize, status: Status) -> Result<Progress, DecodeError> {
+    return Result.Ok(Progress { used: used, made: made, status: status })
+}
+
+#if test
+from "std/collections/vec" import Vec
+from "std/testing/assert" import assert
+from "flate/alphabet" import LENGTH_CODE_ORDER
+from "codec" import Flush
+from "deflater" import Deflater, deflateSettings
+from "whole" import gzip, gunzip, compress, zlibCompress
+from "testdata" import Random, noise, prose
+
+/// What a run of `drive` gave: the output, how much input was taken and how it ended.
+struct Outcome {
+    out: String
+    used: usize
+    done: bool                      // the status was Done
+    error: Option<DecodeError>      // of `read`, or of `finish` at the end of the input
+}
+
+/// Gives `data` to `inflater` in pieces of `step` bytes with `room` for each call, the whole of it. It also checks that
+/// no call gives more than its room and that none stands still.
+fn drive(inflater: *Inflater, data: str, step: usize, room: usize) -> Outcome {
+    local result = Outcome { out: String(), used: 0, done: false, error: Option.None }
+    local end: usize = 0
+    while true {
+        if result.used == end && end < data.len { end = end + step > data.len ? data.len : end + step }
+        local before: usize = result.out.length()
+        switch inflater.read(data[result.used..end], &result.out, room) {
+            case Result.Err(e) {
+                result.error = Option.Some(e)
+                return result
+            }
+            case Result.Ok(p) {
+                assert!(p.made <= room && p.made == result.out.length() - before)
+                result.used += p.used
+                result.done = p.status == Status.Done
+                if p.status == Status.NeedOutput {
+                    assert!(p.made == room)
+                    continue
+                }
+                if p.status == Status.NeedInput { assert!(result.used == end) }
+                if result.used == data.len || (result.done && result.used < end) { break }
+                assert!(p.used > 0 || p.made > 0 || result.used == end)
+            }
+        }
+    }
+    result.error = inflater.finish()
+    return result
+}
+
+fn decodeAll(format: Format, data: str) -> Outcome {
+    local inflater = Inflater(inflateSettings(format))
+    return drive(&inflater, data, data.len + 1, UNLIMITED)
+}
+
+fn failsWith(outcome: *Outcome, error: DecodeError) -> bool {
+    switch outcome.error {
+        case Option.Some(e) { return e == error }
+        case Option.None { return false }
+    }
+}
+
+/// A raw stream written bit by bit, to build what no encoder writes.
+struct Forge {
+    out: String
+    acc: u32
+    held: u32
+}
+
+impl Forge {
+    static fn new() -> Forge { return Forge { out: String(), acc: 0, held: 0 } }
+
+    /// `count` bits of `v`, the lowest first, as header fields and extra bits are written.
+    fn bits(self: *Forge, v: u32, count: u32) {
+        for i in 0..count {
+            self.acc |= ((v >> i) & 1) << self.held
+            self.held += 1
+            if self.held == 8 {
+                self.out.push(self.acc as u8)
+                self.acc = 0
+                self.held = 0
+            }
+        }
+    }
+
+    /// A Huffman code of `count` bits, the highest first.
+    fn code(self: *Forge, v: u32, count: u32) {
+        for i in 0..count { self.bits((v >> (count - 1 - i)) & 1, 1) }
+    }
+
+    fn align(self: *Forge) {
+        if self.held > 0 { self.bits(0, 8 - self.held) }
+    }
+
+    /// A symbol of the fixed literal/length code.
+    fn fixed(self: *Forge, symbol: u32) {
+        if symbol < 144 {
+            self.code(0x30 + symbol, 8)
+        } else if symbol < 256 {
+            self.code(0x190 + symbol - 144, 9)
+        } else if symbol < 280 {
+            self.code(symbol - 256, 7)
+        } else {
+            self.code(0xc0 + symbol - 280, 8)
+        }
+    }
+
+    /// The start of a dynamic block whose code-length code has 2 bits for each of 0, 1, 2 and `fourth`, which is 17 or 18.
+    fn dynamic(self: *Forge, literals: u32, distances: u32, fourth: u32) {
+        self.bits(1, 1)
+        self.bits(2, 2)
+        self.bits(literals - 257, 5)
+        self.bits(distances - 1, 5)
+        self.bits(14, 4)                // 18 of the 19 precode lengths follow, up to symbol 1
+        for i in 0..18 {
+            local symbol: u32 = LENGTH_CODE_ORDER[i] as u32
+            self.bits(symbol == 0 || symbol == 1 || symbol == 2 || symbol == fourth ? 2 : 0, 3)
+        }
+    }
+
+    /// Code length 0, 1 or 2 in the precode of `dynamic`.
+    fn length(self: *Forge, value: u32) {
+        self.code(value, 2)
+    }
+
+    /// `n` zero lengths, 11 to 138, in a block opened with `fourth` 18.
+    fn zeros(self: *Forge, n: u32) {
+        self.code(3, 2)
+        self.bits(n - 11, 7)
+    }
+
+    fn finish(self: *Forge) -> String {
+        self.align()
+        return self.out.clone()
+    }
+}
+
+fn corrupt(data: *String) -> bool {
+    local outcome = decodeAll(Format.Raw, data.asStr())
+    return failsWith(&outcome, DecodeError.Corrupt)
+}
+
+// "Hello" in the three forms of RFC 7692 section 7.2.3: a fixed block, a stored block and two blocks.
+@test fn theStreamsOfTheRfcsDecode() {
+    for stream in ["\xf3\x48\xcd\xc9\xc9\x07\x00", "\x01\x05\x00\xfa\xffHello",
+        "\xf2\x48\x05\x00\x00\x00\xff\xff\xcb\xc9\xc9\x07\x00"] {
+        local outcome = decodeAll(Format.Raw, *stream)
+        assert!(outcome.error.isNone() && outcome.done && outcome.out.equals("Hello"))
+    }
+    local zlib = decodeAll(Format.Zlib, "\x78\x9c\xf3\x48\xcd\xc9\xc9\x07\x00\x05\x8c\x01\xf5")
+    assert!(zlib.error.isNone() && zlib.out.equals("Hello"))
+    local gzip = decodeAll(Format.Gzip,
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00")
+    assert!(gzip.error.isNone() && gzip.out.equals("hello"))
+}
+
+@test fn aForgedDynamicBlockDecodes() {
+    local f = Forge.new()
+    f.dynamic(257, 1, 18)
+    f.zeros(65)
+    f.length(1)                 // 'A'
+    f.zeros(138)
+    f.zeros(52)
+    f.length(1)                 // end of block
+    f.length(0)                 // no distance code
+    f.code(0, 1)
+    f.code(0, 1)
+    f.code(1, 1)
+    local data = f.finish()
+    local outcome = decodeAll(Format.Raw, data.asStr())
+    assert!(outcome.error.isNone() && outcome.out.equals("AA"))
+}
+
+/// A stream of each format with stored, fixed and dynamic blocks and long matches, and what it decodes to.
+fn specimens() -> Vec<(String, String, Format)> {
+    local out = Vec<(String, String, Format)>()
+    local text = prose(1500, 11)
+    text.append(&noise(100, 5))
+    for format in [Format.Raw, Format.Zlib, Format.Gzip] {
+        local deflater = Deflater(deflateSettings(*format, 6))
+        local packed = String()
+        local third: usize = text.length() / 3
+        deflater.write(text.asStr()[0..third], &packed, UNLIMITED, Flush.Full)
+        deflater.write(text.asStr()[third..2 * third], &packed, UNLIMITED, Flush.Sync)
+        deflater.write(text.asStr()[2 * third..text.length()], &packed, UNLIMITED, Flush.Finish)
+        out.push((packed, text.clone(), *format))
+    }
+    return out
+}
+
+@test fn inputSplitAtEveryByteDecodesTheSame() {
+    local all = specimens()
+    for specimen in all {
+        local inflater = Inflater(inflateSettings(specimen.2))
+        for cut in 0..specimen.0.length() + 1 {
+            inflater.reset()
+            local out = String()
+            local used: usize = 0
+            local first = inflater.read(specimen.0.asStr()[0..cut], &out, UNLIMITED).unwrap()
+            used = first.used
+            assert!(used == cut)
+            local second = inflater.read(specimen.0.asStr()[cut..specimen.0.length()], &out, UNLIMITED).unwrap()
+            assert!(used + second.used == specimen.0.length() && second.status == Status.Done)
+            assert!(out.equals(&specimen.1) && inflater.finish().isNone())
+        }
+    }
+}
+
+@test fn piecesAndRoomOfOneByteDecodeTheSame() {
+    local all = specimens()
+    for specimen in all {
+        for sizes in [(1 as usize, 1 as usize), (1, UNLIMITED), (7, 1), (specimen.0.length(), 1), (3, 300), (400, 259)] {
+            local inflater = Inflater(inflateSettings(specimen.2))
+            local outcome = drive(&inflater, specimen.0.asStr(), sizes.0, sizes.1)
+            assert!(outcome.error.isNone() && outcome.done && outcome.out.equals(&specimen.1))
+            assert!(outcome.used == specimen.0.length())
+        }
+    }
+}
+
+@test fn everyCutStreamIsTruncated() {
+    local all = specimens()
+    for specimen in all {
+        for n in 0..specimen.0.length() {
+            local inflater = Inflater(inflateSettings(specimen.2))
+            local outcome = drive(&inflater, specimen.0.asStr()[0..n], n + 1, UNLIMITED)
+            assert!(!outcome.done && failsWith(&outcome, DecodeError.Truncated))
+            assert!(specimen.1.asStr()[0..outcome.out.length()] == outcome.out.asStr())
+        }
+    }
+}
+
+@test fn bytesAfterTheEndStayWithTheCaller() {
+    local all = specimens()
+    for specimen in all {
+        local data = specimen.0.clone()
+        data.append("next request")
+        for step in [1 as usize, 3, 100, 100000] {
+            local inflater = Inflater(inflateSettings(specimen.2))
+            local outcome = drive(&inflater, data.asStr(), *step, UNLIMITED)
+            assert!(outcome.done && outcome.used == specimen.0.length() && outcome.out.equals(&specimen.1))
+        }
+    }
+}
+
+@test fn membersThatFollowEachOtherAreOneStream() {
+    local first = gzip(&String("hello "), 6)
+    local both = first.clone()
+    both.append(&gzip(&String("world"), 9))
+    for step in [1 as usize, 2, 1000] {
+        local inflater = Inflater(inflateSettings(Format.Gzip))
+        local outcome = drive(&inflater, both.asStr(), *step, 3)
+        assert!(outcome.error.isNone() && outcome.out.equals("hello world") && outcome.used == both.length())
+    }
+    local settings = inflateSettings(Format.Gzip)
+    settings.allMembers = false
+    local one = Inflater(settings)
+    local outcome = drive(&one, both.asStr(), 1000, UNLIMITED)
+    assert!(outcome.done && outcome.out.equals("hello ") && outcome.used == first.length())
+}
+
+// CVE-2022-30631: Go's gzip recursed once for each empty member.
+@test fn manyEmptyMembersNeedNoStack() {
+    local member = gzip(&String(), 6)
+    local many = String()
+    for i in 0..200000 { many.append(&member) }
+    local out = gunzip(&many, 0)
+    assert!(out.isOk() && out.unwrap().length() == 0)
+}
+
+@test fn aWrongChecksumOrLengthIsFound() {
+    local text = prose(300, 3)
+    for format in [Format.Zlib, Format.Gzip] {
+        local settings = deflateSettings(*format, 6)
+        local packed = compress(&text, settings)
+        local trailer: usize = *format == Format.Zlib ? 4 : 8
+        for i in packed.length() - trailer..packed.length() {
+            local bad = packed.clone()
+            bad.ptr[i] = bad.at(i) ^ 1
+            local outcome = decodeAll(*format, bad.asStr())
+            assert!(failsWith(&outcome, DecodeError.Checksum))
+        }
+    }
+}
+
+@test fn anErrorStaysUntilAReset() {
+    local inflater = Inflater(inflateSettings(Format.Raw))
+    local out = String()
+    assert!(inflater.read("\x06", &out, 10).isErr())
+    assert!(inflater.read("\x03\x00", &out, 10).isErr())
+    assert!(inflater.finish().isSome())
+    inflater.reset()
+    assert!(inflater.read("\x03\x00", &out, 10).unwrap().status == Status.Done)
+}
+
+@test fn badZlibHeadersAreToldApart() {
+    local method = decodeAll(Format.Zlib, "\x77\x01")
+    local window = decodeAll(Format.Zlib, "\x88\x1c")
+    local check = decodeAll(Format.Zlib, "\x78\x9d")
+    local dictionary = decodeAll(Format.Zlib, "\x78\x20")
+    assert!(failsWith(&method, DecodeError.Unsupported) && failsWith(&window, DecodeError.Corrupt))
+    assert!(failsWith(&check, DecodeError.Corrupt) && failsWith(&dictionary, DecodeError.Unsupported))
+}
+
+@test fn theReservedBlockTypeAndSymbolsAreCorrupt() {
+    local block = Forge.new()
+    block.bits(7, 3)
+    assert!(corrupt(&block.finish()))
+    for symbol in [286 as u32, 287] {
+        local f = Forge.new()
+        f.bits(3, 3)
+        f.fixed(*symbol)
+        f.fixed(256)
+        assert!(corrupt(&f.finish()))
+    }
+    for symbol in [30 as u32, 31] {
+        local f = Forge.new()
+        f.bits(3, 3)
+        f.fixed(b'a' as u32)
+        f.fixed(257)
+        f.code(*symbol, 5)
+        f.fixed(256)
+        assert!(corrupt(&f.finish()))
+    }
+}
+
+@test fn aStoredLengthThatDisagreesIsCorrupt() {
+    assert!(corrupt(&String("\x01\x05\x00\xfb\xffHello")))
+    assert!(corrupt(&String("\x01\x00\x00\x00\x00")))
+}
+
+@test fn aDistanceBeforeTheStartIsCorrupt() {
+    // The first symbol is a match.
+    local f = Forge.new()
+    f.bits(3, 3)
+    f.fixed(257)
+    f.code(0, 5)
+    f.fixed(256)
+    assert!(corrupt(&f.finish()))
+    // One literal and distance 2; long enough that the fast loop reads it.
+    local g = Forge.new()
+    g.bits(3, 3)
+    g.fixed(b'a' as u32)
+    g.fixed(257)
+    g.code(1, 5)
+    g.fixed(256)
+    for i in 0..20 { g.bits(0, 8) }
+    local data = g.finish()
+    assert!(corrupt(&data))
+}
+
+/// A stored block of `n` bytes that is not final, then a match of 3 at `distance`, coded by `symbol` and `extra`.
+fn reachBack(n: usize, symbol: u32, extra: u32, extraBits: u32) -> String {
+    local f = Forge.new()
+    f.bits(0, 3)
+    f.align()
+    f.bits(n as u32, 16)
+    f.bits((~n & 0xffff) as u32, 16)
+    for i in 0..n { f.bits(b'x' as u32, 8) }
+    f.bits(3, 3)
+    f.fixed(257)
+    f.code(symbol, 5)
+    f.bits(extra, extraBits)
+    f.fixed(256)
+    return f.finish()
+}
+
+@test fn aDistanceBeyondTheWindowIsCorrupt() {
+    local settings = inflateSettings(Format.Raw)
+    settings.windowBits = 8
+    local near = reachBack(300, 15, 63, 6)          // distance 256
+    local far = reachBack(300, 16, 0, 7)            // distance 257
+    for room in [1 as usize, UNLIMITED] {
+        local inflater = Inflater(settings)
+        local good = drive(&inflater, near.asStr(), 1000, *room)
+        assert!(good.error.isNone() && good.out.length() == 303)
+        inflater.reset()
+        local bad = drive(&inflater, far.asStr(), 1000, *room)
+        assert!(failsWith(&bad, DecodeError.Corrupt))
+    }
+    // The same stream is fine with a window that holds it.
+    assert!(decodeAll(Format.Raw, far.asStr()).error.isNone())
+}
+
+@test fn aZlibStreamMustStayInTheWindowItNames() {
+    local body = reachBack(300, 16, 0, 7)           // distance 257
+    local data = String("\x08\x1d")                 // a window of 256
+    data.append(&body)
+    local outcome = decodeAll(Format.Zlib, data.asStr())
+    assert!(failsWith(&outcome, DecodeError.Corrupt))
+}
+
+// The window a zlib header names counts for that stream only.
+@test fn eachZlibStreamHasItsOwnWindow() {
+    local text = noise(300, 7)
+    text.append(&text.clone())
+    local wide = zlibCompress(&text, 6)                 // repeats at distance 300
+    local narrow = String("\x08\x1d")
+    narrow.append(&reachBack(300, 16, 0, 7))
+    local inflater = Inflater(inflateSettings(Format.Zlib))
+    local first = drive(&inflater, narrow.asStr(), 1000, UNLIMITED)
+    assert!(failsWith(&first, DecodeError.Corrupt))
+    inflater.reset()
+    local second = drive(&inflater, wide.asStr(), 1000, 7)
+    assert!(second.error.isNone() && second.out.equals(&text))
+    inflater.reset()
+    local third = drive(&inflater, narrow.asStr(), 1000, UNLIMITED)
+    assert!(failsWith(&third, DecodeError.Corrupt))
+}
+
+@test fn overSubscribedAndIncompleteDynamicCodesAreCorrupt() {
+    // Three literals of one bit.
+    local over = Forge.new()
+    over.dynamic(257, 1, 18)
+    over.length(1)
+    over.length(1)
+    over.length(1)
+    over.zeros(138)
+    over.zeros(115)
+    over.length(1)
+    over.length(0)
+    assert!(corrupt(&over.finish()))
+    // Two codes of two bits only.
+    local under = Forge.new()
+    under.dynamic(257, 1, 18)
+    under.length(2)
+    under.zeros(138)
+    under.zeros(117)
+    under.length(2)
+    under.length(0)
+    assert!(corrupt(&under.finish()))
+    // Three distance codes of one bit.
+    local distances = Forge.new()
+    distances.dynamic(257, 3, 18)
+    distances.length(1)
+    distances.zeros(138)
+    distances.zeros(117)
+    distances.length(1)
+    distances.length(1)
+    distances.length(1)
+    distances.length(1)
+    assert!(corrupt(&distances.finish()))
+}
+
+@test fn aBlockThatCannotEndIsCorrupt() {
+    local f = Forge.new()
+    f.dynamic(257, 1, 18)
+    f.length(1)
+    f.length(1)
+    f.zeros(138)
+    f.zeros(117)
+    f.length(0)                 // no code for the end of the block
+    f.length(0)
+    assert!(corrupt(&f.finish()))
+}
+
+@test fn badCodeLengthListsAreCorrupt() {
+    // A repeat before any length.
+    local first = Forge.new()
+    first.bits(1, 1)
+    first.bits(2, 2)
+    first.bits(0, 10)
+    first.bits(0, 4)            // lengths for 16, 17, 18 and 0
+    first.bits(1, 3)
+    first.bits(0, 6)
+    first.bits(1, 3)
+    first.code(1, 1)            // 16
+    first.bits(0, 2)
+    assert!(corrupt(&first.finish()))
+    // A repeat that runs past the last length.
+    local past = Forge.new()
+    past.dynamic(257, 1, 18)
+    past.zeros(138)
+    past.zeros(138)
+    assert!(corrupt(&past.finish()))
+    // 288 literal codes and 32 distance codes are more than there are.
+    local many = Forge.new()
+    many.bits(5, 3)
+    many.bits(31, 5)
+    many.bits(0, 9)
+    assert!(corrupt(&many.finish()))
+    // A code-length code that is not complete.
+    local precode = Forge.new()
+    precode.bits(5, 3)
+    precode.bits(0, 14)
+    precode.bits(1, 3)
+    precode.bits(0, 9)
+    assert!(corrupt(&precode.finish()))
+}
+
+@test fn theOutputLimitIsExact() {
+    local zeros = String(100000, 0 as u8)
+    for format in [Format.Raw, Format.Zlib, Format.Gzip] {
+        local packed = compress(&zeros, deflateSettings(*format, 9))
+        for room in [1 as usize, 4096, UNLIMITED] {
+            if *room == 1 && *format != Format.Raw { continue }
+            local settings = inflateSettings(*format)
+            settings.limit = 100000
+            local inflater = Inflater(settings)
+            local whole = drive(&inflater, packed.asStr(), packed.length(), *room)
+            assert!(whole.error.isNone() && whole.out.length() == 100000)
+            inflater.reset()
+            inflater.setLimit(99999)
+            local over = drive(&inflater, packed.asStr(), packed.length(), *room)
+            assert!(failsWith(&over, DecodeError.Limit) && over.out.length() == 99999)
+        }
+    }
+}
+
+@test fn aBombStopsAtTheLimitWithBoundedMemory() {
+    local zeros = String(64000000, 0 as u8)
+    local packed = gzip(&zeros, 9)
+    assert!(packed.length() < 100000)
+    local settings = inflateSettings(Format.Gzip)
+    settings.limit = 1000000
+    local inflater = Inflater(settings)
+    local out = String()
+    local got = inflater.read(packed.asStr(), &out, UNLIMITED)
+    assert!(got.isErr() && got.unwrapErr() == DecodeError.Limit)
+    assert!(out.length() == 1000000 && out.cap <= 2100000)
+    assert!(gunzip(&packed, 1000).isErr())
+}
+
+// Stored and fixed blocks of no bytes, over and over: the work follows the input and nothing grows.
+@test fn endlessEmptyBlocksEndWithTheInput() {
+    local stored = String()
+    for i in 0..100000 { stored.append("\x00\x00\x00\xff\xff") }
+    local fixed = Forge.new()
+    for i in 0..200000 {
+        fixed.bits(2, 3)
+        fixed.fixed(256)
+    }
+    local coded = fixed.finish()
+    for data in [stored.asStr(), coded.asStr()] {
+        local inflater = Inflater(inflateSettings(Format.Raw))
+        local out = String()
+        local got = inflater.read(*data, &out, 10).unwrap()
+        assert!(got.status == Status.NeedInput && got.used == data.len && out.length() == 0)
+        assert!(inflater.finish().isSome())
+    }
+}
+
+@test fn theEndOfASyncFlushIsTheStartOfABlock() {
+    local deflater = Deflater(deflateSettings(Format.Raw, 6))
+    local packed = String()
+    deflater.write("first message", &packed, UNLIMITED, Flush.Sync)
+    local inflater = Inflater(inflateSettings(Format.Raw))
+    local out = String()
+    inflater.read(packed.asStr()[0..packed.length() - 1], &out, UNLIMITED).unwrap()
+    assert!(!inflater.isAtBlockStart())
+    inflater.read(packed.asStr()[packed.length() - 1..packed.length()], &out, UNLIMITED).unwrap()
+    assert!(inflater.isAtBlockStart() && out.equals("first message"))
+}
+
+@test fn theWindowIsKeptOrDroppedBetweenFinalBlocks() {
+    // "Hello" as a final block, then a final block that refers back to it (RFC 7692 section 7.2.3.4).
+    local hello = "\xf3\x48\xcd\xc9\xc9\x07\x00"
+    local again = "\xf3\x00\x11\x00\x00"
+    local inflater = Inflater(inflateSettings(Format.Raw))
+    local out = String()
+    inflater.read(hello, &out, UNLIMITED).unwrap()
+    inflater.resetKeepWindow()
+    assert!(inflater.read(again, &out, UNLIMITED).unwrap().status == Status.Done)
+    assert!(out.equals("HelloHello"))
+    inflater.reset()
+    local alone = inflater.read(again, &out, UNLIMITED)
+    assert!(alone.isErr() && alone.unwrapErr() == DecodeError.Corrupt)
+}
+
+// zlib 1.4 fixed a read outside the window after a reset in the middle of a stream.
+@test fn aResetInTheMiddleOfAStreamIsSafe() {
+    local all = specimens()
+    for specimen in all {
+        local settings = inflateSettings(specimen.2)
+        local inflater = Inflater(settings)
+        for cut in 0..specimen.0.length() {
+            local out = String()
+            inflater.reset()
+            inflater.read(specimen.0.asStr()[0..cut], &out, 1 + cut % 700).unwrap()
+            if cut % 2 == 0 { inflater.reset() } else { inflater.resetKeepWindow() }
+            out.clear()
+            local got = inflater.read(specimen.0.asStr(), &out, UNLIMITED).unwrap()
+            assert!(got.status == Status.Done && out.equals(&specimen.1))
+        }
+    }
+}
+
+@test fn randomBytesNeverPanic() {
+    local random = Random { seed: 0x9e3779b97f4a7c15 }
+    for format in [Format.Raw, Format.Zlib, Format.Gzip] {
+        local settings = inflateSettings(*format)
+        settings.limit = 100000
+        local inflater = Inflater(settings)
+        for round in 0..4000 {
+            local data = String()
+            if *format == Format.Zlib && round % 2 == 0 { data.append("\x78\x9c") }
+            if *format == Format.Gzip && round % 2 == 0 { data.append("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03") }
+            local n: usize = random.below(round % 16 == 0 ? 3000 : 80)
+            for i in 0..n { data.push((random.next() & 0xff) as u8) }
+            inflater.reset()
+            local outcome = drive(&inflater, data.asStr(), 1 + random.below(600), 1 + random.below(600))
+            assert!(outcome.out.length() <= 100000)
+        }
+    }
+}
+
+// Valid streams with bytes changed, removed and repeated, which reach far deeper than random bytes do.
+@test fn damagedStreamsNeverPanic() {
+    local random = Random { seed: 42 }
+    local all = specimens()
+    for specimen in all {
+        local settings = inflateSettings(specimen.2)
+        settings.limit = 200000
+        local inflater = Inflater(settings)
+        for round in 0..1500 {
+            local data = specimen.0.clone()
+            for change in 0..1 + random.below(4) {
+                if data.length() < 4 { break }
+                local at: usize = random.below(data.length())
+                local kind: usize = random.below(4)
+                if kind == 0 {
+                    data.ptr[at] = data.at(at) ^ ((1 as u8) << random.below(8) as u8)
+                } else if kind == 1 {
+                    data.ptr[at] = (random.next() & 0xff) as u8
+                } else if kind == 2 {
+                    local rest = data.slice(at + 1, data.length() - at - 1)
+                    data.len = at
+                    data.append(&rest)
+                } else {
+                    local rest = data.slice(at / 2, data.length() - at / 2)
+                    data.len = at
+                    data.append(&rest)
+                }
+            }
+            inflater.reset()
+            local step: usize = round % 2 == 0 ? data.length() + 1 : 1 + random.below(50)
+            local room: usize = round % 3 == 0 ? 1 + random.below(400) : UNLIMITED
+            local outcome = drive(&inflater, data.asStr(), step, room)
+            assert!(outcome.out.length() <= 200000)
+        }
+    }
+}
+#endif

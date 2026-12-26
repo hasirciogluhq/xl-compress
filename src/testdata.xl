@@ -1,0 +1,59 @@
+// Seeded data for the tests of the package: the same bytes in every run and on every system.
+#if test
+from "std/str/string" import String
+
+/// xorshift64: `seed` must not be 0.
+export struct Random { seed: u64 }
+
+impl Random {
+    fn next(self: *Random) -> u64 {
+        self.seed ^= self.seed << 13
+        self.seed ^= self.seed >> 7
+        self.seed ^= self.seed << 17
+        return self.seed
+    }
+
+    /// A number below `n`, which is not 0.
+    fn below(self: *Random, n: usize) -> usize {
+        return (self.next() % (n as u64)) as usize
+    }
+}
+
+/// `n` random bytes, which do not compress.
+export fn noise(n: usize, seed: u64) -> String {
+    local random = Random { seed: seed }
+    local out = String()
+    out.reserve(n)
+    for i in 0..n { out.push((random.next() & 0xff) as u8) }
+    return out
+}
+
+/// `n` bytes with the shape of text: words of a small vocabulary, runs, repeated passages from near and far, and some
+/// noise.
+export fn prose(n: usize, seed: u64) -> String {
+    local words: [str; 12] = ["the ", "stream ", "of ", "bytes ", "window ", "a ", "match ", "and ", "block ", "code, ",
+        "length.\n", "distance "]
+    local random = Random { seed: seed }
+    local out = String()
+    out.reserve(n + 512)
+    while out.length() < n {
+        local kind: usize = random.below(20)
+        if kind == 0 {
+            local run: usize = random.below(400)
+            local b: u8 = (random.next() & 0xff) as u8
+            for i in 0..run { out.push(b) }
+        } else if kind == 1 && out.length() > 0 {
+            local start: usize = random.below(out.length())
+            local take: usize = 3 + random.below(300)
+            for i in 0..take { out.push(out.at(start + i % (out.length() - start))) }
+        } else if kind == 2 {
+            for i in 0..random.below(20) { out.push((random.next() & 0xff) as u8) }
+        } else {
+            out.append(words[random.below(12)])
+        }
+    }
+    out.len = n
+    if out.cap > 0 { out.ptr[n] = 0 }
+    return out
+}
+#endif

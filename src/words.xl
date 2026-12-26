@@ -1,0 +1,79 @@
+// Loads and stores of several bytes at once, at any address. 64-bit targets and x86 allow unaligned access; the others
+// go byte by byte. All targets of xlc are little-endian.
+from "std/testing/assert" import assert
+
+/// The 8 bytes at `p` as a little-endian word.
+@inline export fn load64(p: *u8) -> u64 {
+    #if pointerWidth == 64
+    return *(p as *u64)
+    #else
+    local v: u64 = 0
+    for i in 0..8 { v |= (p[i] as u64) << ((i * 8) as u64) }
+    return v
+    #endif
+}
+
+/// The 4 bytes at `p` as a little-endian word.
+@inline export fn load32(p: *u8) -> u32 {
+    #if pointerWidth == 64
+    return *(p as *u32)
+    #else
+    return p[0] as u32 | (p[1] as u32) << 8 | (p[2] as u32) << 16 | (p[3] as u32) << 24
+    #endif
+}
+
+/// Writes `v` to the 8 bytes at `p`.
+@inline export fn store64(p: *u8, v: u64) {
+    #if pointerWidth == 64
+    *(p as *u64) = v
+    #else
+    for i in 0..8 { p[i] = ((v >> ((i * 8) as u64)) & 0xff) as u8 }
+    #endif
+}
+
+/// Writes `v` to the 4 bytes at `p`.
+@inline export fn store32(p: *u8, v: u32) {
+    #if pointerWidth == 64
+    *(p as *u32) = v
+    #else
+    for i in 0..4 { p[i] = ((v >> ((i * 8) as u32)) & 0xff) as u8 }
+    #endif
+}
+
+/// Copies `n` bytes forward, a word at a time, at any addresses. The ranges may overlap only when `dst` is at least 8
+/// bytes below `src`. (The stdlib's memcpy goes byte by byte when an address is not a multiple of 8.)
+export fn copyBytes(dst: *u8, src: *u8, n: usize) {
+    local i: usize = 0
+    while n - i >= 8 {
+        store64(&dst[i], load64(&src[i]))
+        i += 8
+    }
+    while i < n {
+        dst[i] = src[i]
+        i += 1
+    }
+}
+
+@test fn copyingKeepsEveryByte() {
+    local src: [u8; 40] = [0; 40]
+    for i in 0..40 as usize { src[i] = i as u8 }
+    for n in [0, 1, 7, 8, 9, 31] {
+        local dst: [u8; 40] = [255; 40]
+        copyBytes(&dst[1], &src[3], *n as usize)
+        for i in 0..*n as usize { assert!(dst[1 + i] == src[3 + i]) }
+        assert!(dst[0] == 255 && dst[1 + *n as usize] == 255)
+    }
+    copyBytes(&src[0], &src[9], 20)
+    for i in 0..20 as usize { assert!(src[i] == (i + 9) as u8) }
+}
+
+@test fn wordsAreLittleEndianAtAnyAddress() {
+    local b: [u8; 24] = [0; 24]
+    for at in 0..8 as usize {
+        store64(&b[at], 0x0807060504030201)
+        assert!(b[at] == 1 && b[at + 7] == 8)
+        assert!(load64(&b[at]) == 0x0807060504030201 && load32(&b[at]) == 0x04030201)
+        store32(&b[at], 0xa1b2c3d4)
+        assert!(b[at] == 0xd4 && b[at + 3] == 0xa1)
+    }
+}

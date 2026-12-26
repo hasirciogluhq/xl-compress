@@ -1,0 +1,130 @@
+// Speed and size of this package next to std/compress, on the files given as arguments and on two made inputs. bench/zlib.py
+// gives the same numbers for the zlib of the system.
+//   xl run -O3 bench/flate.xl FILE...
+// The std half goes when std/compress does (std 2.0.0).
+from "std" import String, Vec, println
+from "std/sys" import sysClockNanos
+from "std/io/fs" import fsReadAllString
+from "std/os/args" import fromArgv
+import * as ours from "../src"
+import * as old from "std/compress"
+
+define RUNS = 7
+
+/// Nanoseconds of the fastest and of the middle run.
+struct Time { best: u64, middle: u64 }
+
+fn measure<F: fn()>(work: F) -> Time {
+    local all = Vec<u64>()
+    for run in 0..RUNS {
+        local start = sysClockNanos() as u64
+        work()
+        all.push(sysClockNanos() as u64 - start)
+    }
+    all.sort()
+    return Time { best: *all.get(0), middle: *all.get(RUNS / 2) }
+}
+
+/// Millions of bytes a second.
+fn speed(bytes: usize, nanos: u64) -> u64 {
+    return nanos == 0 ? 0 : (bytes as u64) * 1000 / nanos
+}
+
+fn report(name: str, size: usize, packed: usize, pack: Time, unpack: Time) {
+    println("  {:<5} {:>10} bytes {:>5.2}%   pack {:>5} MB/s (middle {:>5})   unpack {:>5} MB/s (middle {:>5})",
+        name, packed, (packed as f64) * 100.0 / (size as f64), speed(size, pack.best), speed(size, pack.middle),
+        speed(size, unpack.best), speed(size, unpack.middle))
+}
+
+fn compare(name: str, data: *String) {
+    local size = data.length()
+    println("{}: {} bytes", name, size)
+    for level in [1, 6, 9] {
+        println(" level {}", *level)
+        local packed = old.deflate(data, *level)
+        local pack = measure(|| {
+            local p = old.deflate(data, *level)
+        })
+        local unpack = measure(|| {
+            local u = old.inflate(&packed, size)
+        })
+        report("std", size, packed.length(), pack, unpack)
+
+        local mine = ours.deflate(data, *level)
+        pack = measure(|| {
+            local p = ours.deflate(data, *level)
+        })
+        local back = ours.inflate(&mine, size)
+        if back.isErr() || !back.unwrap().equals(data) { println("  WRONG: the round trip differs") }
+        unpack = measure(|| {
+            local u = ours.inflate(&mine, size)
+        })
+        report("ours", size, mine.length(), pack, unpack)
+    }
+}
+
+/// Many small messages, each compressed and decompressed on its own, as a server does with small responses.
+fn small(data: *String, size: usize) {
+    local count: usize = data.length() / size
+    if count > 2000 { count = 2000 }
+    local parts = Vec<String>()
+    for i in 0..count { parts.push(data.slice(i * size, size)) }
+    println("{} messages of {} bytes, level 6", count, size)
+    local stdBytes: usize = 0
+    local ownBytes: usize = 0
+    for part in parts {
+        stdBytes += old.deflate(part, 6).length()
+        ownBytes += ours.deflate(part, 6).length()
+    }
+    local stdTime = measure(|| {
+        for part in parts {
+            local p = old.deflate(part, 6)
+            local u = old.inflate(&p, size)
+        }
+    })
+    local ownTime = measure(|| {
+        for part in parts {
+            local p = ours.deflate(part, 6)
+            local u = ours.inflate(&p, size)
+        }
+    })
+    local reused = measure(|| {
+        local deflater = ours.Deflater(ours.deflateSettings(ours.Format.Raw, 6))
+        local inflater = ours.Inflater(ours.inflateSettings(ours.Format.Raw))
+        local packed = String()
+        local back = String()
+        for part in parts {
+            deflater.reset()
+            inflater.reset()
+            packed.clear()
+            back.clear()
+            deflater.write(part.asStr(), &packed, ours.UNLIMITED, ours.Flush.Finish)
+            local got = inflater.read(packed.asStr(), &back, ours.UNLIMITED)
+        }
+    })
+    local total = count * size
+    println("  std         {:>9} bytes   both ways {:>5} MB/s (middle {:>5})", stdBytes, speed(total, stdTime.best),
+        speed(total, stdTime.middle))
+    println("  ours        {:>9} bytes   both ways {:>5} MB/s (middle {:>5})", ownBytes, speed(total, ownTime.best),
+        speed(total, ownTime.middle))
+    println("  ours, reset {:>9} bytes   both ways {:>5} MB/s (middle {:>5})", ownBytes, speed(total, reused.best),
+        speed(total, reused.middle))
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local args = fromArgv(argc, argv)
+    local first = String()
+    for i in 1..args.length() {
+        local data = fsReadAllString(args.get(i).cstr())
+        compare(args.get(i).asStr(), &data)
+        if i == 1 { first = data.clone() }
+    }
+    local zeros = String(4000000, 0 as u8)
+    compare("zeros", &zeros)
+    if first.length() > 0 {
+        small(&first, 200)
+        small(&first, 2000)
+        small(&first, 20000)
+    }
+    return 0
+}

@@ -1,0 +1,312 @@
+// The header of a gzip member (RFC 1952 section 2.3): its fields, how it is written and how it is read in pieces.
+from "std/str/string" import String
+from "std/checksum" import crc32Update
+from "std/testing/assert" import assert
+
+define FLAG_TEXT = 1
+define FLAG_HEADER_CRC = 2
+define FLAG_EXTRA = 4
+define FLAG_NAME = 8
+define FLAG_COMMENT = 16
+define FLAG_RESERVED = 0xe0
+
+/// What a gzip header says about its member. Name and comment are Latin-1 bytes without a NUL; `extra` is the raw
+/// subfields. An empty text is a field that is absent.
+export struct GzipHeader {
+    name: String
+    comment: String
+    extra: String
+    modified: u32      // Unix time, 0 for none
+    os: u8             // 255 for unknown
+    text: bool         // the data is probably text
+    headerCrc: bool    // the header carries a CRC-16 of itself
+}
+
+/// A header with no optional field.
+export fn gzipHeader() -> GzipHeader {
+    return GzipHeader { name: String(), comment: String(), extra: String(), modified: 0, os: 255, text: false,
+        headerCrc: false }
+}
+
+/// Appends the header of `header` to `out`. `level` sets XFL (2: best, 4: fastest). A name or comment ends at its first
+/// NUL; only the first 65535 bytes of `extra` are written.
+export fn writeGzipHeader(out: *String, header: *GzipHeader, level: i32) {
+    local first: usize = out.length()
+    local flags: u8 = 0
+    if header.text { flags |= FLAG_TEXT }
+    if header.headerCrc { flags |= FLAG_HEADER_CRC }
+    if header.extra.length() > 0 { flags |= FLAG_EXTRA }
+    if header.name.length() > 0 { flags |= FLAG_NAME }
+    if header.comment.length() > 0 { flags |= FLAG_COMMENT }
+    out.push(0x1f)
+    out.push(0x8b)
+    out.push(8)
+    out.push(flags)
+    for i in 0..4 as u32 { out.push(((header.modified >> (8 * i)) & 0xff) as u8) }
+    out.push(level >= 9 ? 2 : level == 1 ? 4 : 0)
+    out.push(header.os)
+    if header.extra.length() > 0 {
+        local n: usize = header.extra.length() > 65535 ? 65535 : header.extra.length()
+        out.push((n & 0xff) as u8)
+        out.push((n >> 8) as u8)
+        out.append(header.extra.asStr()[0..n])
+    }
+    writeText(out, &header.name)
+    writeText(out, &header.comment)
+    if header.headerCrc {
+        local crc: u32 = crc32Update(0, &out.ptr[first], out.length() - first)
+        out.push((crc & 0xff) as u8)
+        out.push(((crc >> 8) & 0xff) as u8)
+    }
+}
+
+/// Appends a NUL-terminated field, or nothing for an absent one.
+fn writeText(out: *String, text: *String) {
+    if text.length() == 0 { return }
+    for i in 0..text.length() {
+        local b: u8 = text.at(i)
+        if b == 0 { break }
+        out.push(b)
+    }
+    out.push(0)
+}
+
+/// Where the reading of a header stands.
+export enum HeaderState: u8 { More, Complete, Corrupt, Unsupported, Checksum, Limit }
+
+enum Field: u8 { Fixed, ExtraLength, Extra, Name, Comment, Crc, End }
+
+/// Reads one header from pieces of any size. It keeps at most `fieldLimit` bytes of each field.
+export class GzipHeaderReader {
+    header: GzipHeader
+    field: Field
+    flags: u8
+    have: usize          // bytes of the current field
+    left: usize          // bytes of the extra field still to come
+    value: u32           // a number that is being put together
+    crc: u32             // of every header byte so far
+    fieldLimit: usize
+
+    fn init(self, fieldLimit: usize) {
+        self.header = gzipHeader()
+        self.fieldLimit = fieldLimit
+        self.reset()
+    }
+
+    fn reset(self) {
+        self.header.name.clear()
+        self.header.comment.clear()
+        self.header.extra.clear()
+        self.header.modified = 0
+        self.header.os = 255
+        self.header.text = false
+        self.header.headerCrc = false
+        self.field = Field.Fixed
+        self.flags = 0
+        self.have = 0
+        self.left = 0
+        self.value = 0
+        self.crc = 0
+    }
+
+    /// Takes header bytes from `data[*pos..n]` until the header ends or the bytes do. `*pos` is then past what was taken.
+    fn read(self, data: *u8, n: usize, pos: *usize) -> HeaderState {
+        while self.field != Field.End {
+            if *pos >= n { return HeaderState.More }
+            local b: u8 = data[*pos]
+            *pos += 1
+            if self.field != Field.Crc { self.crc = crc32Update(self.crc, &b, 1) }
+            local state: HeaderState = self.take(b)
+            if state != HeaderState.More { return state }
+        }
+        return HeaderState.Complete
+    }
+
+    fn take(self, b: u8) -> HeaderState {
+        switch self.field {
+            case Field.Fixed { return self.fixed(b) }
+            case Field.ExtraLength {
+                self.value |= (b as u32) << (8 * self.have as u32)
+                self.have += 1
+                if self.have == 2 {
+                    self.left = self.value as usize
+                    if self.left > self.fieldLimit { return HeaderState.Limit }
+                    self.begin(Field.Extra)
+                    if self.left == 0 { self.after(FLAG_EXTRA) }
+                }
+            }
+            case Field.Extra {
+                self.header.extra.push(b)
+                self.left -= 1
+                if self.left == 0 { self.after(FLAG_EXTRA) }
+            }
+            case Field.Name {
+                if b == 0 {
+                    self.after(FLAG_NAME)
+                } else {
+                    if self.header.name.length() >= self.fieldLimit { return HeaderState.Limit }
+                    self.header.name.push(b)
+                }
+            }
+            case Field.Comment {
+                if b == 0 {
+                    self.after(FLAG_COMMENT)
+                } else {
+                    if self.header.comment.length() >= self.fieldLimit { return HeaderState.Limit }
+                    self.header.comment.push(b)
+                }
+            }
+            case Field.Crc {
+                self.value |= (b as u32) << (8 * self.have as u32)
+                self.have += 1
+                if self.have == 2 {
+                    if self.value != (self.crc & 0xffff) { return HeaderState.Checksum }
+                    self.field = Field.End
+                }
+            }
+            case Field.End { }
+        }
+        return HeaderState.More
+    }
+
+    /// One of the ten bytes that every header has.
+    fn fixed(self, b: u8) -> HeaderState {
+        local at: usize = self.have
+        self.have += 1
+        if at == 0 && b != 0x1f { return HeaderState.Corrupt }
+        if at == 1 && b != 0x8b { return HeaderState.Corrupt }
+        if at == 2 && b != 8 { return HeaderState.Unsupported }
+        if at == 3 {
+            if (b & FLAG_RESERVED) != 0 { return HeaderState.Corrupt }
+            self.flags = b
+            self.header.text = (b & FLAG_TEXT) != 0
+            self.header.headerCrc = (b & FLAG_HEADER_CRC) != 0
+        }
+        if at >= 4 && at < 8 { self.header.modified |= (b as u32) << (8 * (at - 4) as u32) }
+        if at == 9 {
+            self.header.os = b
+            self.after(0)
+        }
+        return HeaderState.More
+    }
+
+    fn begin(self, field: Field) {
+        self.field = field
+        self.have = 0
+        self.value = 0
+    }
+
+    /// Goes to the first field that the flags announce after the one of `done` (0: after the fixed part).
+    fn after(self, done: u8) {
+        if done < FLAG_EXTRA && (self.flags & FLAG_EXTRA) != 0 {
+            self.begin(Field.ExtraLength)
+        } else if (done == 0 || done == FLAG_EXTRA) && (self.flags & FLAG_NAME) != 0 {
+            self.begin(Field.Name)
+        } else if done != FLAG_COMMENT && (self.flags & FLAG_COMMENT) != 0 {
+            self.begin(Field.Comment)
+        } else if (self.flags & FLAG_HEADER_CRC) != 0 {
+            self.begin(Field.Crc)
+        } else {
+            self.field = Field.End
+        }
+    }
+}
+
+#if test
+/// Reads `data` in pieces of `step` bytes; the state after the last byte that was needed.
+fn feed(reader: *GzipHeaderReader, data: *String, step: usize) -> HeaderState {
+    local pos: usize = 0
+    local end: usize = 0
+    while end < data.length() {
+        end = end + step > data.length() ? data.length() : end + step
+        local state: HeaderState = reader.read(data.ptr, end, &pos)
+        if state != HeaderState.More { return state }
+    }
+    return HeaderState.More
+}
+
+fn full() -> GzipHeader {
+    local header = gzipHeader()
+    header.name.append("file.txt")
+    header.comment.append("a comment")
+    header.extra.append("AB\x02\x00xy")
+    header.modified = 0x01020304
+    header.os = 3
+    header.text = true
+    header.headerCrc = true
+    return header
+}
+
+@test fn everyFieldComesBackInPiecesOfAnySize() {
+    local header = full()
+    local bytes = String()
+    writeGzipHeader(&bytes, &header, 6)
+    local reader = GzipHeaderReader(65535)
+    for step in 1..bytes.length() + 1 {
+        reader.reset()
+        assert!(feed(&reader, &bytes, step) == HeaderState.Complete)
+        local got = &reader.header
+        assert!(got.name.equals("file.txt") && got.comment.equals("a comment") && got.extra.equals("AB\x02\x00xy"))
+        assert!(got.modified == 0x01020304 && got.os == 3 && got.text && got.headerCrc)
+    }
+    for n in 0..bytes.length() {
+        reader.reset()
+        local cut = bytes.slice(0, n)
+        assert!(feed(&reader, &cut, 1) == HeaderState.More)
+    }
+}
+
+@test fn theSetsOfOptionalFieldsAreRead() {
+    for set in 0..32 {
+        local header = gzipHeader()
+        if (set & 1) != 0 { header.name.append("n") }
+        if (set & 2) != 0 { header.comment.append("c") }
+        if (set & 4) != 0 { header.extra.append("e") }
+        header.headerCrc = (set & 8) != 0
+        header.text = (set & 16) != 0
+        local bytes = String()
+        writeGzipHeader(&bytes, &header, 9)
+        local reader = GzipHeaderReader(65535)
+        assert!(feed(&reader, &bytes, 1) == HeaderState.Complete)
+        assert!(reader.header.name.equals(&header.name) && reader.header.comment.equals(&header.comment))
+        assert!(reader.header.extra.equals(&header.extra) && reader.header.headerCrc == header.headerCrc)
+    }
+}
+
+@test fn aWrongHeaderCrcIsRefused() {
+    local header = full()
+    local bytes = String()
+    writeGzipHeader(&bytes, &header, 6)
+    bytes.ptr[bytes.length() - 1] = bytes.at(bytes.length() - 1) ^ 1
+    local reader = GzipHeaderReader(65535)
+    assert!(feed(&reader, &bytes, 3) == HeaderState.Checksum)
+}
+
+@test fn wrongFixedBytesAreRefused() {
+    local reader = GzipHeaderReader(65535)
+    local cases: [str; 4] = ["\x1e", "\x1f\x8c", "\x1f\x8b\x07", "\x1f\x8b\x08\x20"]
+    local want: [HeaderState; 4] = [HeaderState.Corrupt, HeaderState.Corrupt, HeaderState.Unsupported, HeaderState.Corrupt]
+    for bad, i in cases {
+        reader.reset()
+        local bytes = String(*bad)
+        assert!(feed(&reader, &bytes, 1) == want[i])
+    }
+}
+
+// The field sizes a sender can name must not decide how much is kept (CVE-2022-37434 was in this part of zlib).
+@test fn oversizedFieldsStopAtTheLimit() {
+    local reader = GzipHeaderReader(16)
+    local long = String(100000, b'a')
+    for flag in [FLAG_NAME, FLAG_COMMENT] {
+        reader.reset()
+        local bytes = String("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff")
+        bytes.ptr[3] = *flag as u8
+        bytes.append(&long)
+        assert!(feed(&reader, &bytes, 4096) == HeaderState.Limit)
+        assert!(reader.header.name.length() <= 16 && reader.header.comment.length() <= 16)
+    }
+    reader.reset()
+    local bytes = String("\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\xff\xff")
+    assert!(feed(&reader, &bytes, 1) == HeaderState.Limit && reader.header.extra.length() == 0)
+}
+#endif

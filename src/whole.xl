@@ -1,0 +1,75 @@
+// Whole buffers in and out, on the streaming decoder and encoder. Every decoding function takes the largest output it
+// may make, so that input from outside cannot use more memory than the caller allows.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "codec" import Format, Flush, Status, DecodeError, UNLIMITED
+from "deflater" import Deflater, DeflateSettings, deflateSettings
+from "inflater" import Inflater, InflateSettings, inflateSettings
+
+/// `data` as one whole stream of `settings`.
+export fn compress(data: *String, settings: DeflateSettings) -> String {
+    local deflater = Deflater(settings)
+    local out = String()
+    deflater.write(data.asStr(), &out, UNLIMITED, Flush.Finish)
+    return out
+}
+
+/// The whole stream at the start of `data`, of at most `settings.limit` bytes. A stream that is cut is `Truncated`.
+/// Bytes after a raw or zlib stream are ignored; after gzip members only zero bytes may follow (padding that some tools
+/// add), anything else is `Corrupt`.
+export fn decompress(data: *String, settings: InflateSettings) -> Result<String, DecodeError> {
+    local inflater = Inflater(settings)
+    local out = String()
+    local used: usize = 0
+    local status: Status = Status.NeedInput
+    switch inflater.read(data.asStr(), &out, UNLIMITED) {
+        case Result.Ok(p) {
+            used = p.used
+            status = p.status
+        }
+        case Result.Err(e) { return Result.Err(e) }
+    }
+    if status != Status.Done { return Result.Err(DecodeError.Truncated) }
+    if settings.format == Format.Gzip && settings.allMembers {
+        for i in used..data.length() {
+            if data.at(i) != 0 { return Result.Err(DecodeError.Corrupt) }
+        }
+    }
+    return Result.Ok(out)
+}
+
+fn decompressAs(data: *String, format: Format, limit: usize) -> Result<String, DecodeError> {
+    local settings = inflateSettings(format)
+    settings.limit = limit
+    return decompress(data, settings)
+}
+
+/// `data` as a raw DEFLATE stream (RFC 1951). `level` is 0 (stored blocks only) to 9; other values are clamped.
+export fn deflate(data: *String, level: i32) -> String {
+    return compress(data, deflateSettings(Format.Raw, level))
+}
+
+/// A raw DEFLATE stream decompressed into at most `limit` bytes.
+export fn inflate(data: *String, limit: usize) -> Result<String, DecodeError> {
+    return decompressAs(data, Format.Raw, limit)
+}
+
+/// `data` as a zlib stream (RFC 1950).
+export fn zlibCompress(data: *String, level: i32) -> String {
+    return compress(data, deflateSettings(Format.Zlib, level))
+}
+
+/// A zlib stream decompressed into at most `limit` bytes, its Adler-32 checked.
+export fn zlibDecompress(data: *String, limit: usize) -> Result<String, DecodeError> {
+    return decompressAs(data, Format.Zlib, limit)
+}
+
+/// `data` as one gzip member (RFC 1952) with no name and no time, so equal input gives equal bytes.
+export fn gzip(data: *String, level: i32) -> String {
+    return compress(data, deflateSettings(Format.Gzip, level))
+}
+
+/// Every gzip member of `data`, decompressed into one String of at most `limit` bytes, each CRC-32 and length checked.
+export fn gunzip(data: *String, limit: usize) -> Result<String, DecodeError> {
+    return decompressAs(data, Format.Gzip, limit)
+}

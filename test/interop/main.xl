@@ -1,0 +1,75 @@
+// One side of test/interop.py: compresses or decompresses a file as a program that depends on the package does, in
+// pieces in and pieces out.
+//   main c FORMAT LEVEL WINDOWBITS IN OUT     FORMAT is raw, zlib or gzip; a sync flush follows every third piece
+//   main d FORMAT LEVEL WINDOWBITS IN OUT     LEVEL is not read
+from "std" import String, Vec, Result, println
+from "std/io/fs" import fsReadAllString, fsWrite
+from "std/os/args" import fromArgv
+from "github.com/hasirciogluhq/xl-compress" import Format, Flush, Status, UNLIMITED, Deflater, deflateSettings,
+    Inflater, inflateSettings
+
+define PIECE = 4093      // of input, and of output for each call
+
+fn formatOf(name: *String) -> Format {
+    if name.equals("zlib") { return Format.Zlib }
+    return name.equals("gzip") ? Format.Gzip : Format.Raw
+}
+
+fn pack(data: *String, format: Format, level: i32, bits: u32) -> String {
+    local settings = deflateSettings(format, level)
+    settings.windowBits = bits
+    local deflater = Deflater(settings)
+    local out = String()
+    local used: usize = 0
+    local piece: usize = 0
+    while true {
+        local end: usize = (piece + 1) * PIECE
+        if end > data.length() { end = data.length() }
+        local flush: Flush = end == data.length() ? Flush.Finish : piece % 3 == 2 ? Flush.Sync : Flush.None
+        while true {
+            local got = deflater.write(data.asStr()[used..end], &out, PIECE, flush)
+            used += got.used
+            if got.status == Status.Done { return out }
+            if got.status == Status.NeedInput { break }
+        }
+        piece += 1
+    }
+    return out
+}
+
+/// False when the stream is refused or cut.
+fn unpack(data: *String, format: Format, bits: u32, out: *String) -> bool {
+    local settings = inflateSettings(format)
+    settings.windowBits = bits
+    local inflater = Inflater(settings)
+    local used: usize = 0
+    while true {
+        local end: usize = used + PIECE > data.length() ? data.length() : used + PIECE
+        switch inflater.read(data.asStr()[used..end], out, PIECE) {
+            case Result.Err(_) { return false }
+            case Result.Ok(got) {
+                used += got.used
+                if got.status != Status.NeedOutput && used == data.length() { return inflater.finish().isNone() }
+                if got.status == Status.Done && got.used == 0 && got.made == 0 { return false }
+            }
+        }
+    }
+    return false
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local args = fromArgv(argc, argv)
+    if args.length() != 7 { return 2 }
+    local format = formatOf(args.get(2))
+    local level: i32 = (args.get(3).at(0) - b'0') as i32
+    local bits: u32 = (args.get(4).at(0) - b'0') as u32 * 10 + (args.get(4).at(1) - b'0') as u32
+    local data = fsReadAllString(args.get(5).cstr())
+    local out = String()
+    if args.get(1).equals("c") {
+        out = pack(&data, format, level, bits)
+    } else if !unpack(&data, format, bits, &out) {
+        println("refused")
+        return 1
+    }
+    return fsWrite(args.get(6).cstr(), out.asStr()) ? 0 : 1
+}

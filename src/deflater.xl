@@ -1,0 +1,424 @@
+// The streaming encoder of raw DEFLATE, zlib and gzip: the header, the blocks and the trailer.
+from "std/str/string" import String
+from "std/checksum" import crc32Update, adler32Update
+from "codec" import Format, Flush, Status, Progress
+from "container/gzip_header" import GzipHeader, gzipHeader, writeGzipHeader
+from "flate/deflate" import Encoder, Step
+
+/// What a `Deflater` writes. `deflateSettings` gives the defaults.
+export struct DeflateSettings {
+    format: Format
+    level: i32             // 0 (stored blocks only) to 9 (the most search)
+    windowBits: u32        // 8 to 15: no distance beyond 2^windowBits; smaller takes less memory
+    header: GzipHeader     // gzip only
+}
+
+/// The defaults for `format` at `level`: a 32 KiB window and a gzip header without optional fields.
+export fn deflateSettings(format: Format, level: i32) -> DeflateSettings {
+    return DeflateSettings { format: format, level: level, windowBits: 15, header: gzipHeader() }
+}
+
+/// Encodes a stream given in pieces of any size into pieces of a bounded size. It holds the window and one block of
+/// output, about 400 KiB with a 32 KiB window.
+export class Deflater {
+    settings: DeflateSettings
+    encoder: Encoder
+    sent: usize            // bytes of the encoder's pending output that were given out
+    check: u32
+    size: u32
+    started: bool
+    ended: bool            // the trailer is in the pending output
+
+    /// Levels and window bits outside their range are clamped.
+    fn init(self, settings: DeflateSettings) {
+        self.encoder = Encoder(settings.level, settings.windowBits)
+        self.settings = settings
+        if self.settings.windowBits < 8 { self.settings.windowBits = 8 }
+        if self.settings.windowBits > 15 { self.settings.windowBits = 15 }
+        self.begin()
+    }
+
+    /// Ready for a new stream that refers to nothing before it. This is also how a message is compressed without the
+    /// context of the last one.
+    fn reset(self) {
+        self.encoder.reset()
+        self.begin()
+    }
+
+    fn begin(self) {
+        self.sent = 0
+        self.check = self.settings.format == Format.Zlib ? 1 : 0
+        self.size = 0
+        self.started = false
+        self.ended = false
+    }
+
+    /// Takes `input` and appends at most `room` bytes of compressed data to `out`.
+    ///
+    /// Call it again with the input that was not used while the status is `NeedOutput`, with the same `flush`.
+    /// `NeedInput` means that all input was taken and, with `Sync` or `Full`, that everything is out. A second flush
+    /// with nothing in between writes nothing. `Finish` leads to `Done`; after that the input is not taken.
+    fn write(self, input: str, out: *String, room: usize, flush: Flush) -> Progress {
+        local pos: usize = 0
+        local made: usize = 0
+        while true {
+            local waiting: usize = self.encoder.pending.length() - self.sent
+            if waiting > 0 {
+                local n: usize = room - made
+                if n > waiting { n = waiting }
+                out.append(self.encoder.pending.asStr()[self.sent..self.sent + n])
+                self.sent += n
+                made += n
+                if n < waiting { return Progress { used: pos, made: made, status: Status.NeedOutput } }
+            }
+            self.encoder.pending.clear()
+            self.sent = 0
+            if self.ended { return Progress { used: pos, made: made, status: Status.Done } }
+            if !self.started {
+                self.writeHeader()
+                self.started = true
+                continue
+            }
+            local before: usize = pos
+            local step: Step = self.encoder.step(input.ptr, input.len, &pos, flush)
+            self.account(input[before..pos])
+            if step == Step.NeedInput { return Progress { used: pos, made: made, status: Status.NeedInput } }
+            if step == Step.Ended {
+                self.writeTrailer()
+                self.ended = true
+            }
+        }
+        return Progress { used: pos, made: made, status: Status.Done }
+    }
+
+    fn writeHeader(self) {
+        local out: *String = &self.encoder.pending
+        local level: i32 = self.encoder.level
+        if self.settings.format == Format.Gzip {
+            writeGzipHeader(out, &self.settings.header, level)
+        } else if self.settings.format == Format.Zlib {
+            local hint: u32 = level < 2 ? 0 : level < 6 ? 1 : level == 6 ? 2 : 3
+            local header: u32 = ((8 | (self.settings.windowBits - 8) << 4) << 8) | (hint << 6)
+            header += (31 - header % 31) % 31          // FCHECK makes it a multiple of 31
+            out.push((header >> 8) as u8)
+            out.push((header & 0xff) as u8)
+        }
+    }
+
+    fn writeTrailer(self) {
+        local out: *String = &self.encoder.pending
+        if self.settings.format == Format.Gzip {
+            for i in 0..4 as u32 { out.push(((self.check >> (8 * i)) & 0xff) as u8) }
+            for i in 0..4 as u32 { out.push(((self.size >> (8 * i)) & 0xff) as u8) }
+        } else if self.settings.format == Format.Zlib {
+            for i in 0..4 as u32 { out.push(((self.check >> (24 - 8 * i)) & 0xff) as u8) }
+        }
+    }
+
+    fn account(self, taken: str) {
+        if self.settings.format == Format.Gzip {
+            self.check = crc32Update(self.check, taken.ptr, taken.len)
+            self.size += (taken.len & 0xffffffff) as u32
+        } else if self.settings.format == Format.Zlib {
+            self.check = adler32Update(self.check, taken.ptr, taken.len)
+        }
+    }
+}
+
+#if test
+from "std/collections/vec" import Vec
+from "std/testing/assert" import assert
+from "codec" import UNLIMITED
+from "inflater" import Inflater, inflateSettings
+from "whole" import compress, decompress, deflate, inflate
+from "testdata" import Random, noise, prose
+
+/// Inputs of different shapes and sizes, the awkward ones too.
+fn samples() -> Vec<String> {
+    local out = Vec<String>()
+    out.push(String())
+    out.push(String("a"))
+    out.push(String("ab"))
+    out.push(String("abc"))
+    out.push(String(1000, b'z'))
+    out.push(prose(261, 1))
+    out.push(prose(262, 2))
+    out.push(prose(20000, 3))
+    out.push(prose(200000, 4))
+    out.push(noise(70000, 5))
+    local mixed = noise(40000, 6)
+    mixed.append(&String(100000, 0 as u8))
+    mixed.append(&prose(50000, 7))
+    out.push(mixed)
+    return out
+}
+
+fn settingsOf(format: Format, level: i32, windowBits: u32) -> DeflateSettings {
+    local settings = deflateSettings(format, level)
+    settings.windowBits = windowBits
+    return settings
+}
+
+/// Compresses `data` in pieces of up to `most` bytes, `room` bytes of output at a time.
+fn inPieces(data: *String, settings: DeflateSettings, most: usize, room: usize, seed: u64) -> String {
+    local deflater = Deflater(settings)
+    local random = Random { seed: seed }
+    local out = String()
+    local end: usize = 0
+    local used: usize = 0
+    while true {
+        if used == end && end < data.length() {
+            end += 1 + random.below(most)
+            if end > data.length() { end = data.length() }
+        }
+        local flush: Flush = end == data.length() ? Flush.Finish : Flush.None
+        local got = deflater.write(data.asStr()[used..end], &out, room, flush)
+        assert!(got.made <= room)
+        used += got.used
+        if got.status == Status.Done { break }
+        if got.status == Status.NeedOutput { assert!(got.made == room) }
+    }
+    assert!(used == data.length())
+    return out
+}
+
+/// The stream decodes to `data` with a decoder that has no more than its window.
+fn comesBack(packed: *String, data: *String, format: Format, windowBits: u32) -> bool {
+    local settings = inflateSettings(format)
+    settings.windowBits = windowBits < 8 ? 8 : windowBits
+    local got = decompress(packed, settings)
+    return got.isOk() && got.unwrap().equals(data)
+}
+
+@test fn everyLevelComesBackInEveryFormat() {
+    local all = samples()
+    for data in all {
+        for level in 0..10 {
+            for format in [Format.Raw, Format.Zlib, Format.Gzip] {
+                local packed = compress(data, settingsOf(*format, level, 15))
+                assert!(comesBack(&packed, data, *format, 15))
+            }
+        }
+    }
+}
+
+// A decoder limited to the window rejects any distance beyond it.
+@test fn noDistanceReachesPastTheWindow() {
+    local all = samples()
+    for data in all {
+        for bits in 8..16 as u32 {
+            for level in [0, 1, 4, 9] {
+                local packed = compress(data, settingsOf(Format.Raw, *level, bits))
+                assert!(comesBack(&packed, data, Format.Raw, bits))
+                local wrapped = compress(data, settingsOf(Format.Zlib, *level, bits))
+                assert!(wrapped.at(0) == (8 | (bits - 8) << 4) as u8 && comesBack(&wrapped, data, Format.Zlib, bits))
+            }
+        }
+    }
+}
+
+@test fn theOutputDoesNotDependOnHowTheInputIsCut() {
+    local data = prose(150000, 9)
+    data.append(&noise(30000, 10))
+    data.append(&String(70000, b'-'))
+    for level in 0..10 {
+        for bits in [9 as u32, 15] {
+            local settings = settingsOf(Format.Gzip, level, *bits)
+            local whole = compress(&data, settingsOf(Format.Gzip, level, *bits))
+            local pieces = inPieces(&data, settings, level % 3 == 0 ? 300 : 70000, level % 2 == 0 ? 1000 : UNLIMITED,
+                level as u64 + 1)
+            assert!(pieces.equals(&whole))
+        }
+    }
+}
+
+@test fn outputOfOneByteAtATimeIsTheSame() {
+    local data = prose(3000, 12)
+    for format in [Format.Raw, Format.Zlib, Format.Gzip] {
+        local whole = compress(&data, deflateSettings(*format, 6))
+        local pieces = inPieces(&data, deflateSettings(*format, 6), 1, 1, 3)
+        assert!(pieces.equals(&whole))
+    }
+}
+
+@test fn aSyncFlushSendsEverythingSoFar() {
+    local random = Random { seed: 77 }
+    for level in [0, 1, 6, 9] {
+        for bits in [8 as u32, 10, 15] {
+            local deflater = Deflater(settingsOf(Format.Raw, *level, *bits))
+            local settings = inflateSettings(Format.Raw)
+            settings.windowBits = *bits
+            local inflater = Inflater(settings)
+            local sent = String()
+            local seen = String()
+            local packed = String()
+            for message in 0..60 {
+                local data = prose(random.below(message % 7 == 0 ? 3000 : 40), 100 + message as u64)
+                sent.append(&data)
+                packed.clear()
+                local flush: Flush = message % 11 == 10 ? Flush.Full : Flush.Sync
+                local got = deflater.write(data.asStr(), &packed, UNLIMITED, flush)
+                assert!(got.status == Status.NeedInput && got.used == data.length())
+                if packed.length() > 0 { assert!(packed.asStr()[packed.length() - 4..packed.length()] == "\x00\x00\xff\xff") }
+                local back = inflater.read(packed.asStr(), &seen, UNLIMITED).unwrap()
+                assert!(back.used == packed.length() && seen.equals(&sent))
+                assert!(packed.length() == 0 || inflater.isAtBlockStart())
+            }
+        }
+    }
+}
+
+@test fn aSecondFlushWritesNothing() {
+    local deflater = Deflater(deflateSettings(Format.Raw, 6))
+    local out = String()
+    deflater.write("", &out, UNLIMITED, Flush.Sync)
+    assert!(out.equals("\x00\x00\x00\xff\xff"))
+    for flush in [Flush.Sync, Flush.Full] {
+        assert!(deflater.write("", &out, UNLIMITED, *flush).status == Status.NeedInput)
+        assert!(out.length() == 5)
+    }
+}
+
+// A flush whose output fills the room exactly is still a finished flush.
+@test fn aFlushInSmallRoomEndsOnce() {
+    local data = prose(5000, 21)
+    local whole = String()
+    Deflater(deflateSettings(Format.Raw, 6)).write(data.asStr(), &whole, UNLIMITED, Flush.Sync)
+    for room in [1 as usize, 2, 5, whole.length() - 1, whole.length()] {
+        local deflater = Deflater(deflateSettings(Format.Raw, 6))
+        local out = String()
+        local used: usize = 0
+        local calls: usize = 0
+        while true {
+            local got = deflater.write(data.asStr()[used..data.length()], &out, *room, Flush.Sync)
+            used += got.used
+            calls += 1
+            assert!(calls <= whole.length() + 1)
+            if got.status == Status.NeedInput { break }
+        }
+        assert!(out.equals(&whole))
+    }
+}
+
+@test fn whatFollowsAFullFlushNeedsNothingBeforeIt() {
+    local data = prose(40000, 31)
+    local deflater = Deflater(deflateSettings(Format.Raw, 9))
+    local before = String()
+    deflater.write(data.asStr(), &before, UNLIMITED, Flush.Full)
+    local after = String()
+    deflater.write(data.asStr(), &after, UNLIMITED, Flush.Finish)
+    assert!(comesBack(&after, &data, Format.Raw, 15))
+    local kept = Deflater(deflateSettings(Format.Raw, 9))
+    local first = String()
+    kept.write(data.asStr(), &first, UNLIMITED, Flush.Sync)
+    local second = String()
+    kept.write(data.asStr(), &second, UNLIMITED, Flush.Finish)
+    assert!(!comesBack(&second, &data, Format.Raw, 15) && second.length() < after.length())
+}
+
+@test fn aKeptContextMakesARepeatCheapAndAResetDropsIt() {
+    local message = noise(2000, 41)
+    local deflater = Deflater(deflateSettings(Format.Raw, 6))
+    local first = String()
+    deflater.write(message.asStr(), &first, UNLIMITED, Flush.Sync)
+    local second = String()
+    deflater.write(message.asStr(), &second, UNLIMITED, Flush.Sync)
+    assert!(first.length() > 2000 && second.length() < 40)
+    deflater.reset()
+    local third = String()
+    deflater.write(message.asStr(), &third, UNLIMITED, Flush.Sync)
+    assert!(third.equals(&first))
+}
+
+@test fn aResetInTheMiddleStartsAsNew() {
+    local data = prose(100000, 51)
+    for format in [Format.Zlib, Format.Gzip] {
+        local fresh = compress(&data, deflateSettings(*format, 6))
+        local deflater = Deflater(deflateSettings(*format, 6))
+        local out = String()
+        deflater.write(data.asStr()[0..70000], &out, 100, Flush.None)
+        deflater.reset()
+        out.clear()
+        assert!(deflater.write(data.asStr(), &out, UNLIMITED, Flush.Finish).status == Status.Done)
+        assert!(out.equals(&fresh))
+        assert!(deflater.write("more", &out, UNLIMITED, Flush.None).used == 0 && out.equals(&fresh))
+    }
+}
+
+// CVE-2018-25032: zlib's deflate wrote over its own buffer on input with many distant matches.
+@test fn manyDistantMatchesComeBack() {
+    local block = noise(32000, 61)
+    local data = String()
+    for i in 0..6 { data.append(&block) }
+    local random = Random { seed: 62 }
+    for i in 0..30000 {
+        local at: usize = random.below(data.length() - 4)
+        local piece = data.slice(at, 4)
+        data.append(&piece)
+    }
+    for level in 1..10 {
+        for bits in [9 as u32, 15] {
+            local packed = inPieces(&data, settingsOf(Format.Raw, level, *bits), 5000, 100, level as u64)
+            assert!(comesBack(&packed, &data, Format.Raw, *bits))
+        }
+    }
+}
+
+// Short inputs end in fixed blocks, where zlib once crashed (1.2.12, Z_FIXED).
+@test fn everyShortLengthComesBack() {
+    local data = prose(700, 71)
+    for n in 0..700 as usize {
+        local part = data.slice(0, n)
+        for level in [1, 6, 9] {
+            local packed = deflate(&part, *level)
+            assert!(inflate(&packed, n).unwrap().equals(&part))
+        }
+    }
+}
+
+// Stored blocks cost 5 bytes each, so data that does not compress stays near its size.
+@test fn dataThatDoesNotCompressGrowsByTheFramingOnly() {
+    local data = noise(300000, 81)
+    for level in 0..10 {
+        local packed = deflate(&data, level)
+        assert!(packed.length() <= data.length() + data.length() / 2000 + 64)
+    }
+    for bits in 8..16 as u32 {
+        local packed = compress(&data, settingsOf(Format.Raw, 6, bits))
+        assert!(packed.length() <= data.length() + data.length() / 100 + 64)
+    }
+}
+
+@test fn theSameInputGivesTheSameBytes() {
+    local data = prose(100000, 91)
+    for level in 0..10 {
+        assert!(deflate(&data, level).equals(&deflate(&data, level)))
+    }
+    assert!(deflate(&data, -5).equals(&deflate(&data, 0)) && deflate(&data, 40).equals(&deflate(&data, 9)))
+}
+
+@test fn higherLevelsDoNotCompressWorse() {
+    local data = prose(200000, 92)
+    local fast = deflate(&data, 1).length()
+    local normal = deflate(&data, 6).length()
+    local best = deflate(&data, 9).length()
+    assert!(best <= normal && normal <= fast && fast < deflate(&data, 0).length())
+}
+
+@test fn aGzipHeaderGoesThrough() {
+    local settings = deflateSettings(Format.Gzip, 6)
+    settings.header.name.append("notes.txt")
+    settings.header.comment.append("three fields")
+    settings.header.modified = 1234567890
+    settings.header.headerCrc = true
+    local data = String("content")
+    local packed = String()
+    Deflater(settings).write(data.asStr(), &packed, UNLIMITED, Flush.Finish)
+    local inflater = Inflater(inflateSettings(Format.Gzip))
+    local out = String()
+    assert!(inflater.read(packed.asStr(), &out, UNLIMITED).unwrap().status == Status.Done)
+    local header = inflater.header()
+    assert!(header.name.equals("notes.txt") && header.comment.equals("three fields"))
+    assert!(header.modified == 1234567890 && header.headerCrc && out.equals("content"))
+}
+#endif

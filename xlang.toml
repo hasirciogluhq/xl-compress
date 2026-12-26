@@ -1,0 +1,4 @@
+[package]
+name = "github.com/hasirciogluhq/xl-compress"
+description = "DEFLATE, zlib and gzip with streaming compression and bounded decompression"
+root = "src"

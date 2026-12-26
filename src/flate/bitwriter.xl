@@ -1,0 +1,58 @@
+// The bit writer of the encoder: bits are packed from the lowest one (section 3.1.1) into memory that the owner has
+// reserved.
+from "std/testing/assert" import assert
+from "../words" import store32, copyBytes
+
+export struct BitWriter {
+    dst: *u8
+    at: usize       // bytes written
+    acc: u64        // bits not written yet, fewer than 32
+    held: u32
+}
+
+impl BitWriter {
+    /// Writes the low `count` bits of `v`, at most 32; the bits above them are zero.
+    @inline fn put(self: *BitWriter, v: u64, count: u32) {
+        self.acc |= v << (self.held as u64)
+        self.held += count
+        if self.held >= 32 {
+            store32(&self.dst[self.at], (self.acc & 0xffffffff) as u32)
+            self.at += 4
+            self.acc >>= 32
+            self.held -= 32
+        }
+    }
+
+    /// Writes the held bits, padded with zeros to a whole byte.
+    fn align(self: *BitWriter) {
+        while self.held > 0 {
+            self.dst[self.at] = (self.acc & 0xff) as u8
+            self.at += 1
+            self.acc >>= 8
+            self.held = self.held > 8 ? self.held - 8 : 0
+        }
+        self.acc = 0
+    }
+
+    /// Writes whole bytes; only when nothing is held.
+    fn bytes(self: *BitWriter, src: *u8, n: usize) {
+        self.align()
+        copyBytes(&self.dst[self.at], src, n)
+        self.at += n
+    }
+}
+
+@test fn bitsArePackedFromTheLowestOne() {
+    local out: [u8; 32] = [0; 32]
+    local w = BitWriter { dst: &out[0], at: 0, acc: 0, held: 0 }
+    w.put(1, 1)
+    w.put(2, 2)
+    w.put(0x1234567, 29)
+    w.put(0xffffffff, 32)
+    w.align()
+    assert!(w.at == 8 && out[0] == 0x3d && out[1] == 0x2b && out[2] == 0x1a && out[3] == 0x09)
+    assert!(out[4] == 0xff && out[7] == 0xff)
+    w.put(5, 3)
+    w.bytes(&out[0], 2)
+    assert!(w.at == 11 && out[8] == 5 && out[9] == 0x3d && out[10] == 0x2b)
+}

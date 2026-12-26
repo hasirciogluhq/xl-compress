@@ -1,0 +1,300 @@
+// The encoder of raw DEFLATE: it parses the input into literals and matches and ends blocks. It works one block at a
+// time into `pending`, which the caller drains before asking for the next, so its memory is bounded.
+//
+// What it writes depends on the input, the settings and the places of the flushes, never on how the input was cut into
+// pieces: it looks at a position only when a longest match fits after it, or at a flush.
+from "std/str/string" import String
+from "../codec" import Flush
+from "alphabet" import MIN_MATCH, MAX_MATCH
+from "matcher" import Matcher, Match
+from "block" import Symbols, writeBlock, writeStored
+from "bitwriter" import BitWriter
+
+define LOOKAHEAD = 262      // a longest match and the three bytes of the next hash
+define TOO_FAR = 4096       // a 3-byte match farther than this costs more than three literals
+define BLOCK_SYMBOLS = 16384
+define LEAST_SYMBOLS = 1024
+define STORED_MOST = 65535
+define BLOCK_ROOM = 1024    // more than the header of a dynamic block
+
+/// How hard a level searches (from the table of zlib's deflate.c).
+struct Effort {
+    lazy: bool          // compare with the match that starts one byte later
+    later: usize        // lazy: do not search beyond a match this long
+    nice: usize         // stop at a match this long
+    chain: usize        // candidates looked at
+}
+
+fn effortOf(level: i32) -> Effort {
+    switch level {
+        case 1 { return Effort { lazy: false, later: 0, nice: 8, chain: 4 } }
+        case 2 { return Effort { lazy: false, later: 0, nice: 16, chain: 8 } }
+        case 3 { return Effort { lazy: false, later: 0, nice: 32, chain: 32 } }
+        case 4 { return Effort { lazy: true, later: 4, nice: 16, chain: 16 } }
+        case 5 { return Effort { lazy: true, later: 16, nice: 32, chain: 32 } }
+        case 6 { return Effort { lazy: true, later: 16, nice: 128, chain: 128 } }
+        case 7 { return Effort { lazy: true, later: 32, nice: 128, chain: 256 } }
+        case 8 { return Effort { lazy: true, later: 128, nice: 258, chain: 1024 } }
+        default { return Effort { lazy: true, later: 258, nice: 258, chain: 4096 } }
+    }
+}
+
+/// What one `step` did.
+export enum Step: u8 {
+    More           // there is output in `pending`, or more work with the same input
+    NeedInput      // nothing to do until there is more input or another flush
+    Ended          // the final block is in `pending`, ending on a byte
+}
+
+export class Encoder {
+    level: i32
+    effort: Effort
+    matcher: Matcher
+    symbols: Symbols
+    pending: String
+    acc: u64                // bits of the last block that do not fill a word yet
+    held: u32
+    blockStart: usize       // where the block began in the window buffer
+    rawLost: bool           // its first bytes have left the buffer
+    waiting: bool           // lazy: the byte before `at` is not written yet
+    waitingLength: usize
+    waitingDistance: usize
+    unhashed: usize         // bytes before `at` that had too few bytes after them to be hashed
+    flushed: bool           // a flush is out and nothing came after it
+
+    /// `level` 0 (stored blocks) to 9, `windowBits` 8 to 15; values outside are clamped.
+    fn init(self, level: i32, windowBits: u32) {
+        self.level = level < 0 ? 0 : level > 9 ? 9 : level
+        self.effort = effortOf(self.level)
+        local bits: u32 = windowBits < 8 ? 8 : windowBits > 15 ? 15 : windowBits
+        self.matcher = Matcher(bits)
+        // Half the window, so that a block of literals is shorter than what the window buffer keeps and can be stored.
+        local symbols: usize = (1 as usize) << ((bits - 1) as usize)
+        self.symbols = Symbols(symbols > BLOCK_SYMBOLS ? BLOCK_SYMBOLS : symbols < LEAST_SYMBOLS ? LEAST_SYMBOLS : symbols)
+        self.pending = String()
+        self.clear()
+    }
+
+    /// Ready for a new stream that refers to nothing before it.
+    fn reset(self) {
+        self.matcher.reset()
+        self.clear()
+    }
+
+    fn clear(self) {
+        self.symbols.clear()
+        self.pending.clear()
+        self.acc = 0
+        self.held = 0
+        self.blockStart = 0
+        self.rawLost = false
+        self.waiting = false
+        self.waitingLength = 0
+        self.waitingDistance = 0
+        self.unhashed = 0
+        self.flushed = false
+    }
+
+    /// Takes input from `src[*pos..n]` until a block is ready, a flush is done or more input is needed. `pending` must
+    /// be empty.
+    fn step(self, src: *u8, n: usize, pos: *usize, flush: Flush) -> Step {
+        while true {
+            local draining: bool = flush != Flush.None && *pos == n
+            if self.parse(draining) {
+                self.emit(false)
+                return Step.More
+            }
+            if *pos < n {
+                self.flushed = false
+                local took: usize = self.matcher.append(&src[*pos], n - *pos)
+                *pos += took
+                if took == 0 { self.slide() }
+                continue
+            }
+            switch flush {
+                case Flush.None { return Step.NeedInput }
+                case Flush.Finish {
+                    self.endParse()
+                    self.emit(true)
+                    return Step.Ended
+                }
+                case Flush.Sync, Flush.Full {
+                    local done: bool = self.flushed
+                    if !done {
+                        self.endParse()
+                        self.sync()
+                        self.flushed = true
+                    }
+                    if flush == Flush.Full { self.matcher.dropHistory() }
+                    return done ? Step.NeedInput : Step.More
+                }
+            }
+        }
+        return Step.NeedInput
+    }
+
+    fn slide(self) {
+        // A block whose bytes are about to leave the window can no longer be stored.
+        local out: usize = self.matcher.slide()
+        if self.blockStart >= out {
+            self.blockStart -= out
+        } else {
+            self.blockStart = 0
+            self.rawLost = true
+        }
+    }
+
+    /// Parses what is in the window: down to `LOOKAHEAD` bytes, or all of it when `draining`. True when the block is
+    /// full.
+    fn parse(self, draining: bool) -> bool {
+        if self.unhashed > 0 { self.hashLate() }
+        if self.level == 0 { return self.parseStored() }
+        return self.effort.lazy ? self.parseLazy(draining) : self.parseGreedy(draining)
+    }
+
+    fn parseStored(self) -> bool {
+        local most: usize = self.matcher.window < STORED_MOST ? self.matcher.window : STORED_MOST
+        local span: usize = self.matcher.at - self.blockStart
+        local take: usize = self.matcher.fill - self.matcher.at
+        if take > most - span { take = most - span }
+        self.matcher.at += take
+        return span + take == most
+    }
+
+    fn parseGreedy(self, draining: bool) -> bool {
+        local m: *Matcher = &self.matcher
+        local least: usize = draining ? 1 : LOOKAHEAD
+        while m.fill - m.at >= least {
+            if self.symbols.isFull() { return true }
+            local ahead: usize = m.fill - m.at
+            local found = Match { length: 0, distance: 0 }
+            if ahead >= MIN_MATCH {
+                local back: usize = m.insert(m.at)
+                found = m.longest(m.at, back, MIN_MATCH - 1, ahead < MAX_MATCH ? ahead : MAX_MATCH,
+                    self.effort.chain, self.effort.nice)
+                if found.length == MIN_MATCH && found.distance > TOO_FAR { found.length = 0 }
+            } else {
+                self.unhashed += 1
+            }
+            if found.length >= MIN_MATCH {
+                self.symbols.addMatch(found.length, found.distance)
+                self.hashRange(m.at + 1, m.at + found.length)
+                m.at += found.length
+            } else {
+                self.symbols.addLiteral(m.data[m.at])
+                m.at += 1
+            }
+        }
+        return self.symbols.isFull()
+    }
+
+    /// As zlib's deflate_slow: a match is written only when the one a byte later is not longer.
+    fn parseLazy(self, draining: bool) -> bool {
+        local m: *Matcher = &self.matcher
+        local least: usize = draining ? 1 : LOOKAHEAD
+        while m.fill - m.at >= least {
+            if self.symbols.isFull() { return true }
+            local ahead: usize = m.fill - m.at
+            local found = Match { length: 0, distance: 0 }
+            local before: usize = self.waitingLength
+            if ahead >= MIN_MATCH {
+                local back: usize = m.insert(m.at)
+                local most: usize = ahead < MAX_MATCH ? ahead : MAX_MATCH
+                local above: usize = before >= MIN_MATCH ? before : MIN_MATCH - 1
+                if before < self.effort.later && above < most {
+                    found = m.longest(m.at, back, above, most, self.effort.chain, self.effort.nice)
+                    if found.length == MIN_MATCH && found.distance > TOO_FAR { found.length = 0 }
+                }
+            } else {
+                self.unhashed += 1
+            }
+            if before >= MIN_MATCH && found.length == 0 {
+                // Nothing longer starts here: the match that began one byte back stands.
+                self.symbols.addMatch(before, self.waitingDistance)
+                local end: usize = m.at - 1 + before
+                self.hashRange(m.at + 1, end)
+                m.at = end
+                self.waiting = false
+                self.waitingLength = 0
+                continue
+            }
+            if self.waiting { self.symbols.addLiteral(m.data[m.at - 1]) }
+            self.waiting = true
+            self.waitingLength = found.length
+            self.waitingDistance = found.distance
+            m.at += 1
+        }
+        return self.symbols.isFull()
+    }
+
+    /// Hashes the positions `lo..hi`, which a match covers.
+    fn hashRange(self, lo: usize, hi: usize) {
+        local fill: usize = self.matcher.fill
+        local end: usize = fill >= MIN_MATCH ? fill - MIN_MATCH + 1 : 0
+        if end > hi { end = hi }
+        for i in lo..end { self.matcher.insert(i) }
+        if hi > end { self.unhashed += hi - (end > lo ? end : lo) }
+    }
+
+    /// Hashes the last bytes before a flush, now that what follows them is there.
+    fn hashLate(self) {
+        local m: *Matcher = &self.matcher
+        while self.unhashed > 0 && m.at - self.unhashed + MIN_MATCH <= m.fill {
+            m.insert(m.at - self.unhashed)
+            self.unhashed -= 1
+        }
+    }
+
+    /// Writes the literal that waits for a longer match, at a flush.
+    fn endParse(self) {
+        if !self.waiting { return }
+        self.symbols.addLiteral(self.matcher.data[self.matcher.at - 1])
+        self.waiting = false
+        self.waitingLength = 0
+    }
+
+    /// The end of the bytes that the block stands for.
+    fn blockEnd(self) -> usize {
+        return self.waiting ? self.matcher.at - 1 : self.matcher.at
+    }
+
+    fn writer(self, span: usize) -> BitWriter {
+        local coded: usize = self.symbols.count * 4
+        self.pending.reserve(self.pending.len + (coded > span ? coded : span) + BLOCK_ROOM)
+        return BitWriter { dst: self.pending.ptr, at: self.pending.len, acc: self.acc, held: self.held }
+    }
+
+    fn keep(self, w: *BitWriter) {
+        self.acc = w.acc
+        self.held = w.held
+        self.pending.len = w.at
+        self.pending.ptr[w.at] = 0
+    }
+
+    /// Writes the block that was parsed.
+    fn emit(self, final: bool) {
+        local end: usize = self.blockEnd()
+        local span: usize = end - self.blockStart
+        local w: BitWriter = self.writer(span)
+        local raw: *u8 = nil
+        if !self.rawLost { raw = &self.matcher.data[self.blockStart] }
+        if self.level == 0 {
+            writeStored(&w, raw, span, final)
+        } else {
+            writeBlock(&self.symbols, &w, raw, span, final)
+        }
+        if final { w.align() }
+        self.keep(&w)
+        self.symbols.clear()
+        self.blockStart = end
+        self.rawLost = false
+    }
+
+    /// Ends the block and writes an empty stored block, which leaves the output on a byte boundary (00 00 ff ff).
+    fn sync(self) {
+        if self.blockEnd() > self.blockStart { self.emit(false) }
+        local w: BitWriter = self.writer(0)
+        writeStored(&w, self.matcher.data, 0, false)
+        self.keep(&w)
+    }
+}
