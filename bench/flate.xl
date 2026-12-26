@@ -1,13 +1,11 @@
-// Speed and size of this package next to std/compress, on the files given as arguments and on two made inputs. bench/zlib.py
-// gives the same numbers for the zlib of the system.
+// Speed and size of this package, on the files given as arguments and on two made inputs. bench/zlib.py gives the same
+// numbers for the zlib of the system.
 //   xl run -O3 bench/flate.xl FILE...
-// The std half goes when std/compress does (std 2.0.0).
 from "std" import String, Vec, println
 from "std/sys" import sysClockNanos
 from "std/io/fs" import fsReadAllString
 from "std/os/args" import fromArgv
 import * as ours from "../src"
-import * as old from "std/compress"
 
 define RUNS = 7
 
@@ -30,36 +28,22 @@ fn speed(bytes: usize, nanos: u64) -> u64 {
     return nanos == 0 ? 0 : (bytes as u64) * 1000 / nanos
 }
 
-fn report(name: str, size: usize, packed: usize, pack: Time, unpack: Time) {
-    println("  {:<5} {:>10} bytes {:>5.2}%   pack {:>5} MB/s (middle {:>5})   unpack {:>5} MB/s (middle {:>5})",
-        name, packed, (packed as f64) * 100.0 / (size as f64), speed(size, pack.best), speed(size, pack.middle),
-        speed(size, unpack.best), speed(size, unpack.middle))
-}
-
 fn compare(name: str, data: *String) {
     local size = data.length()
     println("{}: {} bytes", name, size)
     for level in [1, 6, 9] {
-        println(" level {}", *level)
-        local packed = old.deflate(data, *level)
+        local packed = ours.deflate(data, *level)
         local pack = measure(|| {
-            local p = old.deflate(data, *level)
-        })
-        local unpack = measure(|| {
-            local u = old.inflate(&packed, size)
-        })
-        report("std", size, packed.length(), pack, unpack)
-
-        local mine = ours.deflate(data, *level)
-        pack = measure(|| {
             local p = ours.deflate(data, *level)
         })
-        local back = ours.inflate(&mine, size)
+        local back = ours.inflate(&packed, size)
         if back.isErr() || !back.unwrap().equals(data) { println("  WRONG: the round trip differs") }
-        unpack = measure(|| {
-            local u = ours.inflate(&mine, size)
+        local unpack = measure(|| {
+            local u = ours.inflate(&packed, size)
         })
-        report("ours", size, mine.length(), pack, unpack)
+        println("  level {} {:>10} bytes {:>5.2}%   pack {:>5} MB/s (middle {:>5})   unpack {:>5} MB/s (middle {:>5})",
+            *level, packed.length(), (packed.length() as f64) * 100.0 / (size as f64), speed(size, pack.best),
+            speed(size, pack.middle), speed(size, unpack.best), speed(size, unpack.middle))
     }
 }
 
@@ -70,19 +54,9 @@ fn small(data: *String, size: usize) {
     local parts = Vec<String>()
     for i in 0..count { parts.push(data.slice(i * size, size)) }
     println("{} messages of {} bytes, level 6", count, size)
-    local stdBytes: usize = 0
-    local ownBytes: usize = 0
-    for part in parts {
-        stdBytes += old.deflate(part, 6).length()
-        ownBytes += ours.deflate(part, 6).length()
-    }
-    local stdTime = measure(|| {
-        for part in parts {
-            local p = old.deflate(part, 6)
-            local u = old.inflate(&p, size)
-        }
-    })
-    local ownTime = measure(|| {
+    local bytes: usize = 0
+    for part in parts { bytes += ours.deflate(part, 6).length() }
+    local whole = measure(|| {
         for part in parts {
             local p = ours.deflate(part, 6)
             local u = ours.inflate(&p, size)
@@ -103,11 +77,9 @@ fn small(data: *String, size: usize) {
         }
     })
     local total = count * size
-    println("  std         {:>9} bytes   both ways {:>5} MB/s (middle {:>5})", stdBytes, speed(total, stdTime.best),
-        speed(total, stdTime.middle))
-    println("  ours        {:>9} bytes   both ways {:>5} MB/s (middle {:>5})", ownBytes, speed(total, ownTime.best),
-        speed(total, ownTime.middle))
-    println("  ours, reset {:>9} bytes   both ways {:>5} MB/s (middle {:>5})", ownBytes, speed(total, reused.best),
+    println("  whole       {:>9} bytes   both ways {:>5} MB/s (middle {:>5})", bytes, speed(total, whole.best),
+        speed(total, whole.middle))
+    println("  reset       {:>9} bytes   both ways {:>5} MB/s (middle {:>5})", bytes, speed(total, reused.best),
         speed(total, reused.middle))
 }
 

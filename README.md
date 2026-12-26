@@ -117,7 +117,8 @@ bytes may follow.
 ## Speed
 
 Measured with `bench/flate.xl` and `bench/zlib.py` on an Apple M-series laptop with other work running, `-O3`, best of
-seven runs, level 6, in MB/s of uncompressed data. Figures vary by about 10% between runs.
+seven runs, level 6, in MB/s of uncompressed data. Figures vary by about 10% between runs. The `std/compress` rows are
+from std 1.x, which had it.
 
 | Input | Code | Size | Compress | Decompress |
 |---|---|---|---|---|
