@@ -6,7 +6,7 @@ streaming compression and decompression with bounded memory. It depends on the s
 ## Install
 
 ```
-xl pkg add github.com/hasirciogluhq/xl-compress
+xl pkg install github.com/hasirciogluhq/xl-compress
 ```
 
 ## Whole buffers
