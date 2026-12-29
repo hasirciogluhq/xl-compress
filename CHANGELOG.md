@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/hasirciogluhq/xl-compress/compare/v0.1.1...v0.1.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **ci:** publish release tags to the package index ([b61a86d](https://github.com/hasirciogluhq/xl-compress/commit/b61a86d059282a345b74079bf70b2620f639610d))
+
 ## [0.1.1](https://github.com/hasirciogluhq/xl-compress/compare/v0.1.0...v0.1.1) (2026-12-26)
 
 
